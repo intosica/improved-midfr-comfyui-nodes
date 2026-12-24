@@ -70,7 +70,7 @@ export function openEditor(opts) {
   // ---------- state ----------
   let natW = 0, natH = 0, outW = 0, outH = 0;
   let img = null;
-  let boxes = (initBoxes || []).map((b) => ({ x: +b.x, y: +b.y, w: +b.w, h: +b.h, caption: b.caption || "", strength: b.strength == null || b.strength === "" ? null : +b.strength, subtract: b.subtract === true }));
+  let boxes = (initBoxes || []).map((b) => ({ x: +b.x, y: +b.y, w: +b.w, h: +b.h, caption: b.caption || "", strength: b.strength == null || b.strength === "" ? null : +b.strength, feather: b.feather == null || b.feather === "" ? null : +b.feather, subtract: b.subtract === true }));
   let sel = boxes.length ? 0 : -1;
   let tool = "box";
   let brush = 40;                       // image px (mask canvas px / maskK)
@@ -117,6 +117,11 @@ export function openEditor(opts) {
     oninput: () => { if (sel >= 0) { const v = strIn.value.trim(); boxes[sel].strength = v === "" ? null : clamp(+v || 0, 0, 1); emitBoxes(); } } });
   strIn.addEventListener("keydown", (e) => e.stopPropagation());
   const strRow = el("div", { style: { display: "flex", alignItems: "center", gap: "6px" } }, "Strength", strIn, el("span", { className: "dim", textContent: "(blank = auto)" }));
+  const feaIn = el("input", { type: "number", min: 0, max: 512, step: 4, className: "num", placeholder: "default",
+    title: "How many px this box fades out past its edge, so what the edit draws up to the edge blends into the picture. Small boxes usually want more. Blank = the node's Box feather (gear menu).",
+    oninput: () => { if (sel >= 0) { const v = feaIn.value.trim(); boxes[sel].feather = v === "" ? null : Math.round(clamp(+v || 0, 0, 512)); emitBoxes(); } } });
+  feaIn.addEventListener("keydown", (e) => e.stopPropagation());
+  const feaRow = el("div", { style: { display: "flex", alignItems: "center", gap: "6px" } }, "Feather", feaIn, el("span", { className: "dim", textContent: "px (blank = node)" }));
   const subIn = el("input", { type: "checkbox", onchange: () => { if (sel >= 0) { push(); boxes[sel].subtract = subIn.checked; emitBoxes(); renderSide(); scheduleDraw(); } } });
   const subRow = el("label", { style: { display: "flex", alignItems: "center", gap: "6px" },
     title: "A subtraction box is red: it removes its area from the boxes it overlaps and gets no prompt of its own." }, subIn, "Subtract (red cut box)");
@@ -124,7 +129,7 @@ export function openEditor(opts) {
   const clearBoxesBtn = el("button", { textContent: "Clear boxes", onclick: () => { push(); boxes = []; sel = -1; emitBoxes(); renderSide(); scheduleDraw(); } });
   const info = el("div", { className: "dim" });
   const side = el("div", { className: "bbm-side" },
-    el("h4", { textContent: "Boxes" }), chips, capIn, strRow, subRow, el("div", { style: { display: "flex", gap: "6px" } }, delBtn, clearBoxesBtn),
+    el("h4", { textContent: "Boxes" }), chips, capIn, strRow, feaRow, subRow, el("div", { style: { display: "flex", gap: "6px" } }, delBtn, clearBoxesBtn),
     el("h4", { textContent: "Output" }), info,
     el("div", { className: "dim", style: { marginTop: "auto", lineHeight: "1.5" } },
       "Box: drag to draw, drag a box to move, drag a handle to resize (snaps to 16 px).\nCut: same, but the red box removes its area from the boxes it overlaps.\nBrush/Eraser: paint where the edit should happen.\nWheel zooms, Space-drag pans."));
@@ -144,7 +149,7 @@ export function openEditor(opts) {
   const r8 = (v) => Math.round(v * 1e8) / 1e8;
 
   function emitBoxes() {
-    onBoxes?.(boxes.map((b) => ({ x: r8(b.x), y: r8(b.y), w: r8(b.w), h: r8(b.h), caption: b.caption, strength: b.strength, ...(b.subtract ? { subtract: true } : {}) })));
+    onBoxes?.(boxes.map((b) => ({ x: r8(b.x), y: r8(b.y), w: r8(b.w), h: r8(b.h), caption: b.caption, strength: b.strength, ...(b.feather != null ? { feather: b.feather } : {}), ...(b.subtract ? { subtract: true } : {}) })));
     renderInfo();
   }
   function fit() {
@@ -183,7 +188,8 @@ export function openEditor(opts) {
       return c;
     }));
     delBtn.disabled = subIn.disabled = sel < 0;
-    capIn.disabled = strIn.disabled = sel < 0 || boxes[sel].subtract;
+    capIn.disabled = strIn.disabled = feaIn.disabled = sel < 0 || boxes[sel].subtract;
+    feaIn.value = sel >= 0 && boxes[sel].feather != null ? boxes[sel].feather : "";
     subIn.checked = sel >= 0 && boxes[sel].subtract;
     strIn.value = sel >= 0 && boxes[sel].strength != null ? boxes[sel].strength : "";
     capIn.value = sel >= 0 ? boxes[sel].caption : "";
@@ -332,7 +338,7 @@ export function openEditor(opts) {
       } else {
         push();
         const nx = clamp(ix / natW, 0, 1), ny = clamp(iy / natH, 0, 1);
-        boxes.push({ x: snapN(nx, outW), y: snapN(ny, outH), w: 0, h: 0, caption: "", strength: null, subtract: tool === "cut" });
+        boxes.push({ x: snapN(nx, outW), y: snapN(ny, outH), w: 0, h: 0, caption: "", strength: null, feather: null, subtract: tool === "cut" });
         sel = boxes.length - 1; renderSide();
         boxDrag = { kind: "new", ax: nx, ay: ny };
       }

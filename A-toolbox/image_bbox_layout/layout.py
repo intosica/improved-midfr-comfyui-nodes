@@ -16,8 +16,9 @@ import math
 
 def parse_boxes(data):
     """The editor's `bbox_data` (JSON list, coordinates normalised 0..1, top-left origin)
-    -> clean list of {x0,y0,x1,y1,caption,strength,subtract}. Invalid entries are dropped.
-    `subtract` boxes (red in the editor) cut their area out of every other box."""
+    -> clean list of {x0,y0,x1,y1,caption,strength,feather,subtract}. Invalid entries are dropped.
+    `subtract` boxes (red in the editor) cut their area out of every other box. `feather`: px the box fades out over
+    past its edge, None = the node's default."""
     try:
         raw = json.loads(data) if isinstance(data, (str, bytes)) else data
     except (TypeError, ValueError):
@@ -46,8 +47,13 @@ def parse_boxes(data):
                 strength = None
         except (TypeError, ValueError):
             strength = None
+        try:
+            feather = b.get("feather")
+            feather = None if feather in (None, "") else int(min(max(float(feather), 0.0), 512.0))
+        except (TypeError, ValueError, OverflowError):
+            feather = None
         out.append({"x0": x0, "y0": y0, "x1": x1, "y1": y1,
-                    "caption": str(b.get("caption") or "").strip(), "strength": strength,
+                    "caption": str(b.get("caption") or "").strip(), "strength": strength, "feather": feather,
                     "subtract": b.get("subtract") is True})
     return out
 
@@ -75,13 +81,32 @@ def box_rects(bbox_data, width, height, subtract=False):
     return [r for r in rects if r]
 
 
-def box_mask(bbox_data, width, height):
-    """Float32 (height, width) numpy mask: the normal boxes minus the subtraction boxes."""
+def _ramp(height, width, rect, fade):
+    """1 inside rect, easing (smoothstep) to 0 over `fade` px outside it, rounded at the corners."""
+    import numpy as np
+
+    x0, y0, x1, y1 = rect
+    if fade <= 0:
+        m = np.zeros((height, width), dtype="float32")
+        m[y0:y1, x0:x1] = 1.0
+        return m
+    xs = np.arange(width, dtype="float32")[None, :] + 0.5
+    ys = np.arange(height, dtype="float32")[:, None] + 0.5
+    d = np.hypot(np.maximum(np.maximum(x0 - xs, xs - x1), 0), np.maximum(np.maximum(y0 - ys, ys - y1), 0))
+    t = np.clip(1.0 - d / fade, 0.0, 1.0)
+    return (t * t * (3.0 - 2.0 * t)).astype("float32")
+
+
+def box_mask(bbox_data, width, height, feather=0):
+    """Float32 (height, width) numpy mask: the normal boxes minus the subtraction boxes. Each box fades out over its own
+    `feather` px past its edge (`feather` here for boxes that have none), so what the edit draws up to the edge blends in."""
     import numpy as np
 
     m = np.zeros((height, width), dtype="float32")
-    for x0, y0, x1, y1 in box_rects(bbox_data, width, height):
-        m[y0:y1, x0:x1] = 1.0
+    for b in parse_boxes(bbox_data):
+        r = None if b["subtract"] else _rect(b, width, height)
+        if r:
+            m = np.maximum(m, _ramp(height, width, r, feather if b["feather"] is None else b["feather"]))
     for x0, y0, x1, y1 in box_rects(bbox_data, width, height, subtract=True):
         m[y0:y1, x0:x1] = 0.0
     return m
@@ -130,9 +155,9 @@ def build_prompt(bbox_data, width, height, prompt=""):
     return json.dumps(doc, ensure_ascii=False, separators=(",", ":"))
 
 
-def build_passes(bbox_data, width, height, prompt=""):
+def build_passes(bbox_data, width, height, prompt="", feather=0):
     """One edit pass per normal box, in order -> JSON list of {"rect": [x0, y0, x1, y1] (px), "prompt": layout prompt
-    with just that box, "strength": the box's own strength or null, "cut": [[x0, y0, x1, y1], ...] the parts of the
+    with just that box, "strength": the box's own strength or null, "feather": px it fades out over past its edge, "cut": [[x0, y0, x1, y1], ...] the parts of the
     subtraction boxes inside rect (only when there are any)}. [] when there are no boxes.
     A box that the cuts cover completely gets no pass."""
     cuts = box_rects(bbox_data, width, height, subtract=True)
@@ -146,6 +171,7 @@ def build_passes(bbox_data, width, height, prompt=""):
             continue
         one = [{"x": b["x0"], "y": b["y0"], "w": b["x1"] - b["x0"], "h": b["y1"] - b["y0"], "caption": b["caption"]}]
         p = {"rect": list(r), "prompt": build_prompt(one, width, height, prompt), "strength": b["strength"],
+             "feather": feather if b["feather"] is None else b["feather"],
              "caption": b["caption"], "summary": prompt.strip()}
         if cut:
             p["cut"] = cut

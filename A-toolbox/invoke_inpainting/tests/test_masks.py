@@ -146,19 +146,25 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(masks.plan_inpaint(400, 400, box=box, padding=0)["rect"], (150, 100, 250, 200))
         self.assertFalse(masks.plan_inpaint(400, 400, box=box, padding=0)["masked"])
 
-    def test_feather_scales_with_box(self):
-        box = np.zeros((600, 600), "float32"); box[10:110, 10:110] = 1; box[200:600, 200:600] = 1  # 100 px and 400 px (on the edge)
-        f = masks.inner_feather(box > 0.5, 0.2)
-        self.assertEqual(f[0, 0], 0.0)
-        self.assertLess(f[12, 60], 0.1)                   # small box: soft right at its edge
-        self.assertAlmostEqual(float(f[40, 60]), 1.0, 2)  # ...and full 20 px in (0.2 x 100)
-        self.assertLess(f[250, 400], 0.5)                 # big box: 50 px in is still fading (0.2 x 400 = 80 px)
-        self.assertAlmostEqual(float(f[400, 599]), 1.0, 2)  # the picture's edge is not a box edge
+    def test_feather_fades_outward(self):
+        box = np.zeros((600, 600), "float32"); box[100:200, 100:200] = 1; box[300:600, 300:600] = 1  # 100 px and 300 px
+        f = masks.outer_feather(box > 0.5, 0.2)
+        self.assertEqual(f[150, 150], 1.0)                         # nothing inside a box is faded
+        self.assertEqual(f[150, 199], 1.0)
+        self.assertTrue(0.2 < f[150, 210] < 0.9)                   # small box: 24 px floor band
+        self.assertEqual(f[150, 230], 0.0)
+        self.assertTrue(0.2 < f[250, 450] < 1.0)                   # big box: 60 px band, 50 px out still fading
         p = masks.plan_inpaint(600, 600, box=box, padding=32, feather=0.2)
         x0, y0 = p["rect"][:2]
         self.assertEqual(p["feather"].shape, p["alpha"].shape)
-        self.assertLess(p["feather"][12 - y0, 60 - x0], 0.1)
+        self.assertEqual(p["feather"][150 - y0, 150 - x0], 0.0)    # the band only, the box keeps its own alpha
+        self.assertGreater(p["feather"][150 - y0, 210 - x0], 0.2)
         self.assertIsNone(masks.plan_inpaint(600, 600, box=box, padding=32)["feather"])
+        soft = masks.box_ramp(600, 600, (100, 100, 200, 200), 40)  # a soft box keeps its own fade
+        p = masks.plan_inpaint(600, 600, box=soft, padding=32, feather=0.2)
+        x0, y0 = p["rect"][:2]
+        self.assertAlmostEqual(float(p["feather"][150 - y0, 220 - x0]), float(soft[150, 220]), 4)
+        self.assertGreater(p["weight"].max(), 0.99)
 
     def test_empty_inpaint_mask_means_whole_box(self):
         box = np.zeros((128, 128), "float32"); box[:64, :64] = 1

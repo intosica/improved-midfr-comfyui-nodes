@@ -7,7 +7,7 @@ import torch.nn.functional as F
 import nodes as comfy_nodes  # ComfyUI's own nodes.py (common_ksampler)
 
 from .masks import (COHERENCE_MODES, FILL_MODES, MIN_WINDOW_AREA, auto_context_padding, blank_reference, drop_edit_reference, mask_rect,
-                    min_window_padding, plan_inpaint, resize_mask, strength_to_denoise)
+                    min_window_padding, plan_inpaint, resize_mask, strength_to_denoise, box_ramp)
 
 SIGMA_EPS = 1e-4  # Invoke's epsilon in the mask-promotion test
 CUT_MODES = ["keep subject in front", "hole"]
@@ -337,8 +337,9 @@ class InvokeInpaintingMOSS:
                     "(person, object) found inside the cuts is pasted back over it, so the new content sits behind it. "
                     "hole: nothing inside the cuts is drawn (the box gets a hole; text across it comes out broken)"}),
                 "box_feather": ("FLOAT", {"default": 0.15, "min": 0.0, "max": 0.5, "step": 0.01, "tooltip":
-                    "Fade the result in from the edge of each box (or painted mask) over this fraction of its smaller side: 0.15 on a "
-                    "150 px box = about 22 px. Scales with the box, so small boxes get no hard edge and big ones a wide blend. 0 = off"}),
+                    "For hard boxes only (Image BBox Layout's boxes come with their own feather, set per box or by its mask_feather): the edit "
+                    "fades out PAST the box edge over this fraction of the box's smaller side, at least 24 px, and that band is partly "
+                    "regenerated so it meets the edit smoothly. Nothing inside the box is faded. 0 = hard edge"}),
             },
         }
 
@@ -367,7 +368,7 @@ class InvokeInpaintingMOSS:
             orig = image[:1, :, :, :3].to(out.device).float()
             # the cut grown past the paste-back's blend (outside the boxes that is the untouched picture anyway, so no seam where the
             # box ends) times the matte, its soft fringe tightened so the old backdrop does not ghost through the hair
-            r = mask_blur + edge_size + 8
+            r = mask_blur + edge_size + 8 + 64  # + the box feather band past the box edge
             cut = _blur(torch.from_numpy(_grow(cut, r))[None, None], 9)[0, 0].numpy()
             matte = np.clip((subject_matte(orig) - 0.15) / 0.7, 0.0, 1.0)
             a = torch.from_numpy(cut * matte).float().to(out.device)
@@ -444,7 +445,9 @@ class InvokeInpaintingMOSS:
             # the text encoder sees the box plus auto_context_padding only: showing it more of the picture pulls the picture's
             # other objects into the box. The sampled window is a different, bigger one (see min_window_padding).
             eff_pad = auto_context_padding(x0, y0, x1, y1) if context_padding < 0 else context_padding
-            box = np.zeros((H, W), dtype=np.float32)
+            fpx = p.get("feather")  # px this box fades out over past its edge (Image BBox Layout); None = the node's box_feather
+            fpx = min(float(fpx), eff_pad) if fpx else 0.0  # the band has to fit in the crop the box is drawn in
+            box = box_ramp(H, W, (x0, y0, x1, y1), fpx) if fpx > 0 else np.zeros((H, W), dtype=np.float32)
             box[y0:y1, x0:x1] = 1.0
             # Image BBox Layout's red subtraction boxes: a hole in the box, unless run() draws the box whole and puts the subject back
             cuts = [] if cut_mode == "_whole" else [[int(v) for v in c] for c in p.get("cut") or []]
@@ -465,7 +468,7 @@ class InvokeInpaintingMOSS:
                     tx0, ty0 = max(0, x0 - eff_pad), max(0, y0 - eff_pad)
                     tx1, ty1 = min(W, x1 + eff_pad), min(H, y1 + eff_pad)
                     tw, th = tx1 - tx0, ty1 - ty0
-                    tb = np.ascontiguousarray(box[ty0:ty1, tx0:tx1])  # the box (minus its cuts) inside the tight crop
+                    tb = np.ascontiguousarray((box[ty0:ty1, tx0:tx1] > 0.99).astype(np.float32))  # the box (minus its cuts) in the tight crop
                     tinp_t = torch.from_numpy(np.ascontiguousarray(pinp[ty0:ty1, tx0:tx1] * tb)).float()[None] if pinp is not None else None
                     # the layout prompt's coordinates are relative to the picture the model sees: redo them for the window
                     sub_prompt = _layout_prompt(p.get("caption"), p.get("summary", ""), x0 - wx0, y0 - wy0, x1 - wx0, y1 - wy0, wx1 - wx0, wy1 - wy0) \
@@ -489,7 +492,7 @@ class InvokeInpaintingMOSS:
                     sub = _resize(crop, sh, sw)
                     bx0, bx1 = int((x0 - px0) * fx), min(sw, int(np.ceil((x1 - px0) * fx)))
                     by0, by1 = int((y0 - py0) * fy), min(sh, int(np.ceil((y1 - py0) * fy)))
-                    box = np.zeros((sh, sw), dtype=np.float32)
+                    box = box_ramp(sh, sw, (bx0, by0, bx1, by1), fpx * fx) if fpx > 0 else np.zeros((sh, sw), dtype=np.float32)
                     box[by0:by1, bx0:bx1] = 1.0
                     for cx0, cy0, cx1, cy1 in cuts:
                         box[int((cy0 - py0) * fy):int(np.ceil((cy1 - py0) * fy)), int((cx0 - px0) * fx):int(np.ceil((cx1 - px0) * fx))] = 0.0
@@ -627,8 +630,8 @@ class InvokeInpaintingMOSS:
             # different patch (grey wall turning white) inside a changed object is part of the change
             keep = _soft_dil(torch.maximum(chg, closed), 9, 9)[0, 0]
             alpha = alpha * keep
-        if plan["feather"] is not None:  # last, so edge_restore's hard cut-off does not sharpen it again
-            alpha = alpha * torch.from_numpy(np.ascontiguousarray(plan["feather"])).float().to(alpha.device)
+        if plan["feather"] is not None:  # the band past the box edge, last so edge_restore's cut-off does not sharpen it again
+            alpha = torch.maximum(alpha, torch.from_numpy(np.ascontiguousarray(plan["feather"])).float().to(alpha.device))
         if seam_match:
             gen = _seam_match(gen, crop[:, :, :, :3].float(), alpha)
         a = alpha[None, :, :, None]

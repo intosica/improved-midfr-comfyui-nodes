@@ -161,19 +161,30 @@ def fade_alpha(area, fade_px=16):
     return (1.0 - fade).astype("float32")
 
 
-def inner_feather(area, frac=0.15):
-    """1 deep inside each region of `area`, easing to 0 at its edge over `frac` of that region's smaller side, so a small box
-    gets a narrow fade and a big one a wide fade (a fixed px fade is a hard line on a small box whose content changed)."""
-    if frac <= 0 or not area.any():
-        return area.astype("float32")
-    from scipy.ndimage import label, maximum
+def box_ramp(height, width, rect, fade):
+    """1 inside rect, easing (smoothstep) to 0 over `fade` px outside it, rounded at the corners (as Image BBox Layout does)."""
+    x0, y0, x1, y1 = rect
+    xs = np.arange(width, dtype="float32")[None, :] + 0.5
+    ys = np.arange(height, dtype="float32")[:, None] + 0.5
+    d = np.hypot(np.maximum(np.maximum(x0 - xs, xs - x1), 0), np.maximum(np.maximum(y0 - ys, ys - y1), 0))
+    t = np.clip(1.0 - d / max(fade, 1e-6), 0.0, 1.0)
+    return (t * t * (3.0 - 2.0 * t)).astype("float32")
 
-    dist = _distance_to_black(area.astype("float32"))
-    lab, n = label(area)
-    side = 2.0 * np.asarray(maximum(dist, lab, np.arange(1, n + 1)), "float32")  # ~ smaller side of each region
-    f = np.maximum(1.0, frac * np.concatenate([[1.0], side])[lab])
-    t = np.clip(dist / f, 0.0, 1.0)
-    return (t * t * (3.0 - 2.0 * t) * area).astype("float32")
+
+def outer_feather(core, frac=0.15, floor=24.0):
+    """1 on `core`, easing (smoothstep) to 0 outside it over max(floor, frac x the smaller side of the nearest region) px.
+    Outward, so nothing drawn inside the box is faded away; the floor makes the band relatively wider on a small box."""
+    if frac <= 0 or not core.any():
+        return core.astype("float32")
+    from scipy.ndimage import distance_transform_edt, label, maximum
+
+    inside = distance_transform_edt(core)
+    lab, n = label(core)
+    side = 2.0 * np.asarray(maximum(inside, lab, np.arange(1, n + 1)), "float32")  # ~ smaller side of each region
+    dist, (iy, ix) = distance_transform_edt(~core, return_indices=True)
+    f = np.maximum(floor, frac * np.concatenate([[1.0], side])[lab[iy, ix]])
+    t = np.clip(1.0 - dist / f, 0.0, 1.0)
+    return (t * t * (3.0 - 2.0 * t)).astype("float32")
 
 
 # ---------------------------------------------------------------- strength -> ComfyUI denoise
@@ -198,15 +209,26 @@ def plan_inpaint(height, width, box=None, inpaint=None, scale="auto", edge_size=
              no inpaint mask, is itself the area to repaint.
     padding: with crop, grow the crop by this many px on every side (clamped to the image) so the model sees
              surrounding context; only the box is repainted and pasted back.
-    feather: fade the paste in from the edge of the box (or the painted mask) over this fraction of its smaller side.
+    feather: a hard box fades out past its edge over this fraction of its smaller side (at least 24 px). A soft box (Image
+             BBox Layout's boxes with their feather) keeps its own fade. In that band the result is pasted and denoised
+             partly, so an edit that reaches the box edge blends into the picture. Not used with a painted inpaint mask.
     Returns dict: rect, crop_size (w, h), proc_size (w, h), weight (None or proc-size denoise mask),
-    alpha (crop-size paste-back alpha), feather (None or crop-size inner fade, applied last), masked (bool)."""
+    alpha (crop-size paste-back alpha), feather (None or crop-size outer fade, applied last as a floor), masked (bool)."""
     box_hard = None
-    rect = mask_rect(box) if box is not None else None
+    soft = None
+    rect = mask_rect(box, 0.01) if box is not None else None
     if rect is None:
         rect = (0, 0, width, height)
     else:
-        box_hard = box > 0.5
+        box_hard = box > 0.99
+        if not box_hard.any():
+            box_hard = box > 0.5
+        if ((box > 0.01) & (box < 0.99)).mean() > 0.0005:
+            soft = np.clip(box, 0, 1).astype("float32")
+        elif feather > 0:
+            soft = outer_feather(box_hard, feather)
+        if soft is not None:
+            rect = mask_rect(soft, 0.01)
     if not crop:
         rect = (0, 0, width, height)
     elif padding > 0:
@@ -229,7 +251,7 @@ def plan_inpaint(height, width, box=None, inpaint=None, scale="auto", edge_size=
         if m.max() <= 0.001:
             m = None
     inpaint_painted = m is not None
-    if m is None and box_crop is not None and (not crop or padding > 0):
+    if m is None and box_crop is not None and (not crop or padding > 0 or soft is not None):
         m = box_crop.copy()  # no mask painted: repaint the box
 
     if m is None:
@@ -241,15 +263,12 @@ def plan_inpaint(height, width, box=None, inpaint=None, scale="auto", edge_size=
         if paste_crop is not None:
             alpha = alpha * paste_crop
     fade = None
-    if feather > 0 and inpaint_painted:
-        fade = inner_feather(m > 0.5, feather)
-    elif feather > 0 and box_hard is not None:
-        fade = inner_feather(box_hard, feather)[y0:y1, x0:x1]  # on the whole picture: the crop's own edge is not an edge
-    edge_weight = weight  # edge_restore judges the cells by the mask before the fade
-    if fade is not None and weight is not None:
-        # the fade band is also denoised less (regenerated only late), so what the model draws there already follows the
-        # original's shapes and the blend shows no ghost of a half-faded new object
-        weight = weight * np.sqrt(resize_mask(fade, pw, ph))
+    edge_weight = weight  # edge_restore judges the cells by the hard box, before the fade
+    if soft is not None and not inpaint_painted:
+        fade = soft[y0:y1, x0:x1] * (1.0 - box_crop)  # only past the box edge: inside it the paste stays as planned
+        if weight is not None:
+            # the band is regenerated partly (late in the run), so it follows the picture's shapes and meets the edit smoothly
+            weight = np.maximum(weight, resize_mask(fade, pw, ph))
     return {"rect": rect, "crop_size": (cw, ch), "proc_size": (pw, ph), "weight": weight,
             "alpha": alpha.astype("float32"), "feather": fade, "edge_weight": edge_weight, "masked": m is not None}
 

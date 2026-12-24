@@ -16,7 +16,7 @@ class ImageBBoxLayout:
     DESCRIPTION = (
         "Upload an image (resized, sides snapped to 16), then draw and prompt boxes and paint a mask in the editor. "
         "prompt is a MOSS-Image layout prompt, or just your text when there are no boxes. "
-        "boxes = the plain boxes minus the red subtraction boxes (for Invoke Inpainting's box_mask). painted = just what you painted, plus the mask "
+        "boxes = the boxes minus the red subtraction boxes, each fading out past its edge over its feather (for Invoke Inpainting's box_mask). painted = just what you painted, plus the mask "
         "input and any transparency in the image (for Invoke Inpainting's inpaint_mask). "
         "passes = one edit per box with its own prompt and strength (for Invoke Edit Boxes). "
         "cuts = the part of the boxes the red subtraction boxes took out (for Invoke Inpainting's cut_mask: the box is then drawn whole "
@@ -34,11 +34,13 @@ class ImageBBoxLayout:
                 "prompt": ("STRING", {"default": "", "multiline": True,
                                       "tooltip": "Description of the whole image"}),
                 "bbox_data": ("STRING", {"default": "[]", "tooltip": "Boxes drawn in the editor (managed by the UI)"}),
-                # Legacy: the node used to build a grown/feathered mask from these. Unused now, kept only so the
-                # widget values saved in older workflows still line up. Hidden in the UI.
+                # Legacy: unused, kept only so the widget values saved in older workflows still line up. Hidden in the UI.
                 "mask_mode": (list(MASK_MODES), {"default": "boxes + masks", "tooltip": "(unused)"}),
                 "mask_grow": ("INT", {"default": 32, "min": 0, "max": 512, "step": 8, "tooltip": "(unused)"}),
-                "mask_feather": ("INT", {"default": 32, "min": 0, "max": 512, "step": 8, "tooltip": "(unused)"}),
+                "mask_feather": ("INT", {"default": 32, "min": 0, "max": 512, "step": 4, "tooltip":
+                    "Box feather (px): every box fades out over this many px past its edge (boxes output and passes), so an edit that "
+                    "reaches the edge blends into the picture instead of stopping at a hard line. A box's own Feather in the editor "
+                    "wins. 0 = hard edges"}),
                 # Managed by the editor; hidden there.
                 "mask_file": ("STRING", {"default": "", "tooltip": "Set by the editor"}),
             },
@@ -80,7 +82,7 @@ class ImageBBoxLayout:
         import numpy as np
         import torch
 
-        boxes = box_mask(bbox_data, w, h)  # normal boxes minus the subtraction boxes
+        boxes = box_mask(bbox_data, w, h, mask_feather)  # normal boxes minus the subtraction boxes, soft edges
         ext = None
         if mask is not None:  # external mask: first item, resized to the image if needed
             ext_t = mask.reshape(-1, mask.shape[-2], mask.shape[-1])[:1].unsqueeze(1).float()
@@ -94,12 +96,12 @@ class ImageBBoxLayout:
                 pm = None
             if pm is not None:
                 ext = pm if ext is None else np.maximum(ext, pm)
-        boxes_t = torch.from_numpy(boxes).float().unsqueeze(0)  # hard boxes, no grow/feather
+        boxes_t = torch.from_numpy(boxes).float().unsqueeze(0)
         painted = alpha_mask[0].cpu().numpy()  # transparency in the image
         if ext is not None:
             painted = np.maximum(painted, ext)
         painted_t = torch.from_numpy(np.ascontiguousarray(painted)).float().clamp(0, 1).unsqueeze(0)
-        return (img, painted_t, build_prompt(bbox_data, w, h, prompt), boxes_t, build_passes(bbox_data, w, h, prompt),
+        return (img, painted_t, build_prompt(bbox_data, w, h, prompt), boxes_t, build_passes(bbox_data, w, h, prompt, mask_feather),
                 torch.from_numpy(cut_mask(bbox_data, w, h)).float().unsqueeze(0))
 
 

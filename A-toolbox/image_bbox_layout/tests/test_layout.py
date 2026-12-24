@@ -161,6 +161,16 @@ class SubtractTests(unittest.TestCase):
         self.assertEqual(c[48:, 48:].min(), 1.0)  # box b fully cut
         self.assertEqual((c + layout.box_mask(self.data, 64, 64)).max(), 1.0)  # together: the full boxes
 
+    def test_box_feather(self):
+        d = json.dumps([{"x": 0.25, "y": 0.25, "w": 0.25, "h": 0.25, "caption": "a"},
+                        {"x": 0.0, "y": 0.75, "w": 0.25, "h": 0.25, "caption": "b", "feather": 4}])
+        m = layout.box_mask(d, 64, 64, 8)
+        self.assertEqual(m[16:32, 16:32].min(), 1.0)       # inside: untouched
+        self.assertTrue(0.0 < m[24, 36] < 1.0)             # 4 px past box a: fading (node's 8 px)
+        self.assertEqual(m[24, 42], 0.0)
+        self.assertEqual(m[56, 22], 0.0)                   # box b's own 4 px feather is over by 6 px out
+        self.assertEqual([p["feather"] for p in json.loads(layout.build_passes(d, 64, 64, "", 8))], [8, 4])
+
     def test_mask_prompt_and_passes(self):
         m = layout.box_mask(self.data, 64, 64)
         self.assertEqual(m[0:16, 0:32].min(), 1.0)  # untouched part of box a
