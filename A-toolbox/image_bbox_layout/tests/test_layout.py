@@ -147,3 +147,31 @@ class PassesTests(unittest.TestCase):
         self.assertNotIn('"caption":"b"', out[0]["prompt"])
         self.assertEqual(L.build_passes("[]", 64, 64), "[]")
 
+
+class SubtractTests(unittest.TestCase):
+    data = json.dumps([{"x": 0.0, "y": 0.0, "w": 0.5, "h": 0.5, "caption": "a"},
+                       {"x": 0.25, "y": 0.25, "w": 0.5, "h": 0.5, "caption": "ignored", "subtract": True},
+                       {"x": 0.75, "y": 0.75, "w": 0.25, "h": 0.25, "caption": "b"},
+                       {"x": 0.75, "y": 0.75, "w": 0.25, "h": 0.25, "subtract": True}])
+
+    def test_cut_mask(self):
+        c = layout.cut_mask(self.data, 64, 64)
+        self.assertEqual(c[16:32, 16:32].min(), 1.0)  # taken out of box a
+        self.assertEqual(c[40:48, 40:48].max(), 0.0)  # cut outside every box: nothing taken
+        self.assertEqual(c[48:, 48:].min(), 1.0)  # box b fully cut
+        self.assertEqual((c + layout.box_mask(self.data, 64, 64)).max(), 1.0)  # together: the full boxes
+
+    def test_mask_prompt_and_passes(self):
+        m = layout.box_mask(self.data, 64, 64)
+        self.assertEqual(m[0:16, 0:32].min(), 1.0)  # untouched part of box a
+        self.assertEqual(m[16:32, 16:32].max(), 0.0)  # cut out of box a
+        self.assertEqual(m[48:, 48:].max(), 0.0)  # box b fully cut
+        self.assertEqual(layout.box_rects(self.data, 64, 64, subtract=True), [(16, 16, 48, 48), (48, 48, 64, 64)])
+        p = layout.build_prompt(self.data, 64, 64, "s")
+        self.assertNotIn("ignored", p)
+        self.assertEqual(p.count('"label"'), 2)  # a and b, no items for cuts
+        out = json.loads(layout.build_passes(self.data, 64, 64, "s"))
+        self.assertEqual(len(out), 1)  # b is covered by its cut: no pass
+        self.assertEqual(out[0]["rect"], [0, 0, 32, 32])
+        self.assertEqual(out[0]["cut"], [[16, 16, 32, 32]])
+        self.assertFalse(layout.parse_boxes(boxes((0, 0, 1, 1, "x")))[0]["subtract"])

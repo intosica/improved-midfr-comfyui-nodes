@@ -2,17 +2,18 @@
 // modelled on InvokeAI's canvas (without layers). It lives outside the node graph, so panning the graph, the DOM
 // widget scaling and node redraws can't make it laggy: one 2D canvas, redrawn only when something changes.
 //
-//   Tools:  B brush · E eraser · C box · V / Space-drag / middle-drag pan · wheel zoom · [ ] brush size
+//   Tools:  B brush · E eraser · C box · X cut (red subtraction box) · V / Space-drag / middle-drag pan · wheel zoom · [ ] brush size
 //           Ctrl+Z undo · Ctrl+Shift+Z / Ctrl+Y redo · 0 fit · Delete removes the selected box · Esc / Done closes
 //
 // The caller owns persistence: onBoxes(boxes) fires on every box change, onMask(blobOrNull) once when the editor closes
 // with a changed mask.
 
-const COLORS = ["#ff5252", "#40c4ff", "#ffd740", "#69f0ae", "#e040fb", "#ff9100", "#18ffff", "#b2ff59"];
+const COLORS = ["#7c4dff", "#40c4ff", "#ffd740", "#69f0ae", "#e040fb", "#ff9100", "#18ffff", "#b2ff59"];
 const MASK_MAX = 1280;      // longest side of the mask canvas
 const GRID = 16;            // boxes snap to this many OUTPUT pixels (MOSS works on a 16 px grid)
 const HANDLE = 6;           // handle half-size, screen px
 const UNDO_MAX = 20;
+const CUT = "#ff1744";      // subtraction boxes; red is kept out of COLORS so a normal box never looks like one
 const MASK_RGB = "rgb(214,64,230)";
 
 const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
@@ -69,7 +70,7 @@ export function openEditor(opts) {
   // ---------- state ----------
   let natW = 0, natH = 0, outW = 0, outH = 0;
   let img = null;
-  let boxes = (initBoxes || []).map((b) => ({ x: +b.x, y: +b.y, w: +b.w, h: +b.h, caption: b.caption || "", strength: b.strength == null || b.strength === "" ? null : +b.strength }));
+  let boxes = (initBoxes || []).map((b) => ({ x: +b.x, y: +b.y, w: +b.w, h: +b.h, caption: b.caption || "", strength: b.strength == null || b.strength === "" ? null : +b.strength, subtract: b.subtract === true }));
   let sel = boxes.length ? 0 : -1;
   let tool = "box";
   let brush = 40;                       // image px (mask canvas px / maskK)
@@ -87,9 +88,10 @@ export function openEditor(opts) {
 
   const mkTool = (label, title, t) => el("button", { textContent: label, title, onclick: () => setTool(t) });
   const bBox = mkTool("Box", "Box (C)", "box"), bBrush = mkTool("Brush", "Brush (B)", "brush"),
+    bCut = mkTool("Cut", "Subtraction box (X): red, removes its area from the boxes under it", "cut"),
     bErase = mkTool("Erase", "Eraser (E)", "erase"), bView = mkTool("Pan", "Pan (V or hold Space)", "view");
-  const toolBtns = { box: bBox, brush: bBrush, erase: bErase, view: bView };
-  const tools = el("div", { className: "bbm-tools" }, bBox, bBrush, bErase, bView);
+  const toolBtns = { box: bBox, cut: bCut, brush: bBrush, erase: bErase, view: bView };
+  const tools = el("div", { className: "bbm-tools" }, bBox, bCut, bBrush, bErase, bView);
 
   const sizeIn = el("input", { type: "range", min: 2, max: 400, value: brush, title: "Brush size ([ and ])",
     oninput: () => { brush = +sizeIn.value; sizeNum.value = brush; scheduleDraw(); } });
@@ -115,21 +117,25 @@ export function openEditor(opts) {
     oninput: () => { if (sel >= 0) { const v = strIn.value.trim(); boxes[sel].strength = v === "" ? null : clamp(+v || 0, 0, 1); emitBoxes(); } } });
   strIn.addEventListener("keydown", (e) => e.stopPropagation());
   const strRow = el("div", { style: { display: "flex", alignItems: "center", gap: "6px" } }, "Strength", strIn, el("span", { className: "dim", textContent: "(blank = auto)" }));
+  const subIn = el("input", { type: "checkbox", onchange: () => { if (sel >= 0) { push(); boxes[sel].subtract = subIn.checked; emitBoxes(); renderSide(); scheduleDraw(); } } });
+  const subRow = el("label", { style: { display: "flex", alignItems: "center", gap: "6px" },
+    title: "A subtraction box is red: it removes its area from the boxes it overlaps and gets no prompt of its own." }, subIn, "Subtract (red cut box)");
   const delBtn = el("button", { textContent: "Delete box", onclick: deleteSel });
   const clearBoxesBtn = el("button", { textContent: "Clear boxes", onclick: () => { push(); boxes = []; sel = -1; emitBoxes(); renderSide(); scheduleDraw(); } });
   const info = el("div", { className: "dim" });
   const side = el("div", { className: "bbm-side" },
-    el("h4", { textContent: "Boxes" }), chips, capIn, strRow, el("div", { style: { display: "flex", gap: "6px" } }, delBtn, clearBoxesBtn),
+    el("h4", { textContent: "Boxes" }), chips, capIn, strRow, subRow, el("div", { style: { display: "flex", gap: "6px" } }, delBtn, clearBoxesBtn),
     el("h4", { textContent: "Output" }), info,
     el("div", { className: "dim", style: { marginTop: "auto", lineHeight: "1.5" } },
-      "Box: drag to draw, drag a box to move, drag a handle to resize (snaps to 16 px).\nBrush/Eraser: paint where the edit should happen.\nWheel zooms, Space-drag pans."));
+      "Box: drag to draw, drag a box to move, drag a handle to resize (snaps to 16 px).\nCut: same, but the red box removes its area from the boxes it overlaps.\nBrush/Eraser: paint where the edit should happen.\nWheel zooms, Space-drag pans."));
   side.lastChild.style.whiteSpace = "pre-line";
 
   const root = el("div", { className: "bbm" }, top, el("div", { className: "bbm-main" }, tools, stage, side));
   document.body.append(root);
 
   // ---------- helpers ----------
-  const color = (i) => COLORS[i % COLORS.length];
+  const color = (i) => (boxes[i].subtract ? CUT : COLORS[i % COLORS.length]);
+  const name = (i) => `${boxes[i].subtract ? "Cut" : "Box"} ${i + 1}`;
   const toScreen = (ix, iy) => [view.tx + ix * view.s, view.ty + iy * view.s];
   const toImage = (sx, sy) => [(sx - view.tx) / view.s, (sy - view.ty) / view.s];
   const evPt = (e) => { const r = cv.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; };
@@ -138,7 +144,7 @@ export function openEditor(opts) {
   const r8 = (v) => Math.round(v * 1e8) / 1e8;
 
   function emitBoxes() {
-    onBoxes?.(boxes.map((b) => ({ x: r8(b.x), y: r8(b.y), w: r8(b.w), h: r8(b.h), caption: b.caption, strength: b.strength })));
+    onBoxes?.(boxes.map((b) => ({ x: r8(b.x), y: r8(b.y), w: r8(b.w), h: r8(b.h), caption: b.caption, strength: b.strength, ...(b.subtract ? { subtract: true } : {}) })));
     renderInfo();
   }
   function fit() {
@@ -171,12 +177,14 @@ export function openEditor(opts) {
   }
   function renderSide() {
     chips.replaceChildren(...boxes.map((b, i) => {
-      const c = el("button", { className: "bbm-chip" + (i === sel ? " on" : ""), textContent: `Box ${i + 1}`, title: b.caption || "(no prompt)",
+      const c = el("button", { className: "bbm-chip" + (i === sel ? " on" : ""), textContent: name(i), title: b.subtract ? "Subtraction box" : b.caption || "(no prompt)",
         onclick: () => { sel = i; renderSide(); scheduleDraw(); } });
       c.style.setProperty("--c", color(i));
       return c;
     }));
-    capIn.disabled = delBtn.disabled = strIn.disabled = sel < 0;
+    delBtn.disabled = subIn.disabled = sel < 0;
+    capIn.disabled = strIn.disabled = sel < 0 || boxes[sel].subtract;
+    subIn.checked = sel >= 0 && boxes[sel].subtract;
     strIn.value = sel >= 0 && boxes[sel].strength != null ? boxes[sel].strength : "";
     capIn.value = sel >= 0 ? boxes[sel].caption : "";
     renderInfo();
@@ -234,8 +242,10 @@ export function openEditor(opts) {
       const [sx0, sy0] = toScreen(x0, y0), [sx1, sy1] = toScreen(x1, y1);
       const c = color(i), on = i === sel;
       ctx.fillStyle = c + (on ? "33" : "1f"); ctx.fillRect(sx0, sy0, sx1 - sx0, sy1 - sy0);
-      ctx.strokeStyle = c; ctx.lineWidth = on ? 3 : 2; ctx.strokeRect(sx0, sy0, sx1 - sx0, sy1 - sy0);
-      const label = `Box ${i + 1}` + (b.caption ? `: ${b.caption.slice(0, 28)}${b.caption.length > 28 ? "…" : ""}` : "");
+      ctx.strokeStyle = c; ctx.lineWidth = on ? 3 : 2;
+      if (b.subtract) ctx.setLineDash([8, 5]);
+      ctx.strokeRect(sx0, sy0, sx1 - sx0, sy1 - sy0); ctx.setLineDash([]);
+      const label = name(i) + (!b.subtract && b.caption ? `: ${b.caption.slice(0, 28)}${b.caption.length > 28 ? "…" : ""}` : "");
       ctx.font = "12px sans-serif";
       const tw = ctx.measureText(label).width + 10;
       ctx.fillStyle = c; ctx.fillRect(sx0, sy0, Math.min(tw, Math.max(60, sx1 - sx0)), 17);
@@ -322,8 +332,8 @@ export function openEditor(opts) {
       } else {
         push();
         const nx = clamp(ix / natW, 0, 1), ny = clamp(iy / natH, 0, 1);
-        boxes.push({ x: snapN(nx, outW), y: snapN(ny, outH), w: 0, h: 0, caption: "", strength: null });
-        sel = boxes.length - 1;
+        boxes.push({ x: snapN(nx, outW), y: snapN(ny, outH), w: 0, h: 0, caption: "", strength: null, subtract: tool === "cut" });
+        sel = boxes.length - 1; renderSide();
         boxDrag = { kind: "new", ax: nx, ay: ny };
       }
     }
@@ -363,7 +373,7 @@ export function openEditor(opts) {
       scheduleDraw(); return;
     }
     // hover cursor
-    if (tool === "box" && !space) {
+    if ((tool === "box" || tool === "cut") && !space) {
       const hnd = hitHandle(sx, sy);
       cv.style.cursor = hnd ? HCUR[hnd] : hitBox(sx, sy) >= 0 ? "move" : "crosshair";
     }
@@ -411,6 +421,7 @@ export function openEditor(opts) {
     else if (k === "b") setTool("brush");
     else if (k === "e") setTool("erase");
     else if (k === "c") setTool("box");
+    else if (k === "x") setTool("cut");
     else if (k === "v") setTool("view");
     else if (k === "0" || k === "f") { fit(); scheduleDraw(); }
     else if (k === "[") { brush = clamp(Math.round(brush * 0.85 - 1), 2, 400); sizeIn.value = sizeNum.value = brush; scheduleDraw(); }

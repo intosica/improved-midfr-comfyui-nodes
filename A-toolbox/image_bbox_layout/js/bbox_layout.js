@@ -62,7 +62,8 @@ function notifyChange(delay = 0) {
 
 const clamp01 = (v) => Math.min(1, Math.max(0, v));
 
-const COLORS = ["#ff5252", "#40c4ff", "#ffd740", "#69f0ae", "#e040fb", "#ff9100", "#18ffff", "#b2ff59"];
+const COLORS = ["#7c4dff", "#40c4ff", "#ffd740", "#69f0ae", "#e040fb", "#ff9100", "#18ffff", "#b2ff59"];
+const CUT = "#ff1744";  // subtraction boxes (same as bbox_modal.js)
 const MAX_STAGE_H = 520;
 const EMPTY_H = 150;
 const EXTRA_H = 112;       // buttons + summary + padding around the preview
@@ -103,7 +104,7 @@ app.registerExtension({
     for (const w of [imageW, dataW, maskW]) if (w) { w.hidden = true; w.computeSize = () => [0, -4]; }
     addStyle();
 
-    let boxes = [];       // {x,y,w,h,caption}, normalised
+    let boxes = [];       // {x,y,w,h,caption,strength,subtract?}, normalised
     let aspect = 0;       // image width / height once loaded
     let maskImg = null;   // the painted mask (alpha), for the preview
     let promptMode = false; // the plain prompt box is shown instead of the box editor: keep the picture, drop the editing UI
@@ -146,7 +147,7 @@ app.registerExtension({
           const x = clamp01(+r.x), y = clamp01(+r.y);
           const w = Math.min(+r.w, 1 - x), h = Math.min(+r.h, 1 - y);
           if (!(w > 0) || !(h > 0)) continue;
-          boxes.push({ x, y, w, h, caption: typeof r.caption === "string" ? r.caption : "", strength: r.strength == null || r.strength === "" ? null : +r.strength });
+          boxes.push({ x, y, w, h, caption: typeof r.caption === "string" ? r.caption : "", strength: r.strength == null || r.strength === "" ? null : +r.strength, ...(r.subtract === true ? { subtract: true } : {}) });
         }
       }
     }
@@ -171,10 +172,10 @@ app.registerExtension({
       c.clearRect(0, 0, W, H);
       if (maskImg) { c.globalAlpha = 0.55; c.drawImage(maskImg, 0, 0, W, H); c.globalAlpha = 1; }
       boxes.forEach((b, i) => {
-        const col = COLORS[i % COLORS.length];
+        const col = b.subtract ? CUT : COLORS[i % COLORS.length];
         const x = b.x * W, y = b.y * H, w = b.w * W, h = b.h * H;
         c.fillStyle = col + "26"; c.fillRect(x, y, w, h);
-        c.strokeStyle = col; c.lineWidth = 3; c.strokeRect(x, y, w, h);
+        c.strokeStyle = col; c.lineWidth = 3; c.setLineDash(b.subtract ? [12, 7] : []); c.strokeRect(x, y, w, h); c.setLineDash([]);
         c.font = "bold 18px sans-serif"; c.fillStyle = col; c.fillRect(x, y, 26, 24);
         c.fillStyle = "#000"; c.textBaseline = "middle"; c.textAlign = "center"; c.fillText(String(i + 1), x + 13, y + 13); c.textAlign = "start";
       });

@@ -1,10 +1,11 @@
 # Image BBox Layout (MOSS)
 
-Category `image/layout`. Outputs: `image`, `painted`, `prompt`, `boxes`.
+Category `image/layout`. Outputs: `image`, `painted`, `prompt`, `boxes`, `passes`, `cuts`.
 
 1. Click the upload box (or drop an image). It is resized to `max_megapixels` with sides snapped to 16, which is what MOSS-Image needs.
 2. Click **Edit boxes & mask** (or the picture) to open the full-screen editor, modelled on Invoke's canvas without layers. It sits outside the node graph, so it stays smooth.
    - **Box** (`C`): drag to draw a box, drag a box to move it, drag a handle to resize. Edges snap to 16 px of the output size and the box size is shown. Type each box's prompt in the side panel.
+   - **Cut** (`X`): draws a red, dashed subtraction box. It removes its area from every box it overlaps (in the `boxes` mask and in each Invoke Edit Boxes pass) and gets no prompt of its own. **Subtract** in the side panel turns any box into a cut box and back. Normal boxes are never red.
    - **Brush** (`B`) / **Eraser** (`E`): paint where the edit should happen (shown in magenta). `[` and `]` change the brush size.
    - **Pan** (`V`, hold `Space`, or middle/right-drag), mouse wheel to zoom, `0` to fit.
    - `Ctrl+Z` undo, `Ctrl+Shift+Z` / `Ctrl+Y` redo, `Delete` removes the selected box, `Esc` or **Done** closes. Changes apply live; the mask is saved when you close.
@@ -19,9 +20,18 @@ Category `image/layout`. Outputs: `image`, `painted`, `prompt`, `boxes`.
 **With no boxes, `prompt` is just the text you typed**, so it can go straight into the text encoder either way. Turn MOSS-Image's prompt upsampler off when using layouts (it rewrites them). Layout prompting is marked experimental by MOSS-Image ([format reference](https://github.com/OpenMOSS/MOSS-Image/blob/main/USERGUIDE.md)).
 
 ## Masks
-- `boxes`: the plain boxes, no grow or feather. Feed this to **Invoke Inpainting (MOSS)** as `box_mask`.
+- `boxes`: the plain boxes minus the red cut boxes, no grow or feather. Feed this to **Invoke Inpainting (MOSS)** as `box_mask`.
+- `cuts`: what the red cut boxes took out of the boxes. Feed it to Invoke Inpainting's `cut_mask` and leave `cut_mode` on **keep subject in front**: the boxes are then drawn whole (a title stays one word) and only the subject inside the cut (found with RMBG-2.0, which is downloaded to `models/RMBG/RMBG-2.0` the first time if ComfyUI-RMBG has not already put it there) is pasted back over it, so the title runs behind a head. Without `cut_mask` the cut is a plain hole in the box, and text drawn across it comes out broken. Per-box mode (`passes`) does the same from the passes themselves.
 - `painted`: only what you painted, no grow or feather. Paint it in the editor (Brush / Eraser). It is saved as a small mask file, not in the image. Feed this to **Invoke Inpainting (MOSS)** as `inpaint_mask`.
 Anything transparent in the uploaded image, and the optional `mask` input, are merged into `painted`. (Older versions also had a grown/feathered `mask` output; it was removed. Old workflows still load.)
+
+## Boxes from agents or other nodes
+Connect a STRING to the optional `bbox_json` input and it is used instead of the editor's boxes (when not empty). Same JSON as the hidden `bbox_data` widget, coordinates 0..1 from the top left:
+```json
+[{"x": 0.02, "y": 0.03, "w": 0.96, "h": 0.15, "caption": "large bold title text reading \"PRISM MAG\""},
+ {"x": 0.44, "y": 0.03, "w": 0.41, "h": 0.17, "subtract": true}]
+```
+`caption` = the box's prompt, `strength` = 0..1 or null, `subtract: true` = red cut box. A script can also just set `bbox_data` in the workflow (the editor then shows the boxes).
 
 Tests (Pillow, numpy): `python -m unittest discover -s tests`.
 

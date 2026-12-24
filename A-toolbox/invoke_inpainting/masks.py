@@ -161,6 +161,21 @@ def fade_alpha(area, fade_px=16):
     return (1.0 - fade).astype("float32")
 
 
+def inner_feather(area, frac=0.15):
+    """1 deep inside each region of `area`, easing to 0 at its edge over `frac` of that region's smaller side, so a small box
+    gets a narrow fade and a big one a wide fade (a fixed px fade is a hard line on a small box whose content changed)."""
+    if frac <= 0 or not area.any():
+        return area.astype("float32")
+    from scipy.ndimage import label, maximum
+
+    dist = _distance_to_black(area.astype("float32"))
+    lab, n = label(area)
+    side = 2.0 * np.asarray(maximum(dist, lab, np.arange(1, n + 1)), "float32")  # ~ smaller side of each region
+    f = np.maximum(1.0, frac * np.concatenate([[1.0], side])[lab])
+    t = np.clip(dist / f, 0.0, 1.0)
+    return (t * t * (3.0 - 2.0 * t) * area).astype("float32")
+
+
 # ---------------------------------------------------------------- strength -> ComfyUI denoise
 def strength_to_denoise(strength, shift):
     """Invoke strength is the starting sigma; ComfyUI's denoise is a position in time that the model's
@@ -171,7 +186,7 @@ def strength_to_denoise(strength, shift):
 
 # ---------------------------------------------------------------- plan (everything except the model calls)
 def plan_inpaint(height, width, box=None, inpaint=None, scale="auto", edge_size=16,
-                 coherence_mode="Gaussian Blur", min_denoise=0.0, mask_blur=16, crop=True, padding=0):
+                 coherence_mode="Gaussian Blur", min_denoise=0.0, mask_blur=16, crop=True, padding=0, feather=0.0):
     """Work out the crop, processing size, denoise mask and paste-back alpha.
 
     box:     HxW float, the generation box(es). None / empty -> the whole image. Several boxes -> one crop
@@ -183,8 +198,9 @@ def plan_inpaint(height, width, box=None, inpaint=None, scale="auto", edge_size=
              no inpaint mask, is itself the area to repaint.
     padding: with crop, grow the crop by this many px on every side (clamped to the image) so the model sees
              surrounding context; only the box is repainted and pasted back.
+    feather: fade the paste in from the edge of the box (or the painted mask) over this fraction of its smaller side.
     Returns dict: rect, crop_size (w, h), proc_size (w, h), weight (None or proc-size denoise mask),
-    alpha (crop-size paste-back alpha), masked (bool)."""
+    alpha (crop-size paste-back alpha), feather (None or crop-size inner fade, applied last), masked (bool)."""
     box_hard = None
     rect = mask_rect(box) if box is not None else None
     if rect is None:
@@ -212,6 +228,7 @@ def plan_inpaint(height, width, box=None, inpaint=None, scale="auto", edge_size=
             m = m * box_crop
         if m.max() <= 0.001:
             m = None
+    inpaint_painted = m is not None
     if m is None and box_crop is not None and (not crop or padding > 0):
         m = box_crop.copy()  # no mask painted: repaint the box
 
@@ -223,8 +240,18 @@ def plan_inpaint(height, width, box=None, inpaint=None, scale="auto", edge_size=
         alpha = resize_mask(fade_alpha(area, mask_blur), cw, ch)
         if paste_crop is not None:
             alpha = alpha * paste_crop
+    fade = None
+    if feather > 0 and inpaint_painted:
+        fade = inner_feather(m > 0.5, feather)
+    elif feather > 0 and box_hard is not None:
+        fade = inner_feather(box_hard, feather)[y0:y1, x0:x1]  # on the whole picture: the crop's own edge is not an edge
+    edge_weight = weight  # edge_restore judges the cells by the mask before the fade
+    if fade is not None and weight is not None:
+        # the fade band is also denoised less (regenerated only late), so what the model draws there already follows the
+        # original's shapes and the blend shows no ghost of a half-faded new object
+        weight = weight * np.sqrt(resize_mask(fade, pw, ph))
     return {"rect": rect, "crop_size": (cw, ch), "proc_size": (pw, ph), "weight": weight,
-            "alpha": alpha.astype("float32"), "masked": m is not None}
+            "alpha": alpha.astype("float32"), "feather": fade, "edge_weight": edge_weight, "masked": m is not None}
 
 
 FILL_MODES = ["grey", "blurred", "keep"]

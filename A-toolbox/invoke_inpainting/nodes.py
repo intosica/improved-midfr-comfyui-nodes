@@ -10,6 +10,69 @@ from .masks import (COHERENCE_MODES, FILL_MODES, MIN_WINDOW_AREA, auto_context_p
                     min_window_padding, plan_inpaint, resize_mask, strength_to_denoise)
 
 SIGMA_EPS = 1e-4  # Invoke's epsilon in the mask-promotion test
+CUT_MODES = ["keep subject in front", "hole"]
+RMBG_REPO = "1038lab/RMBG-2.0"  # BiRefNet weights, same folder ComfyUI-RMBG uses
+_MATTE = {}
+
+
+def subject_matte(img_bhwc):
+    """Soft (H, W) numpy foreground matte of the first picture (people, objects; not the backdrop or flat text) from RMBG-2.0."""
+    import importlib.util
+    import os
+    import sys
+    import types
+
+    import folder_paths
+
+    if "m" not in _MATTE:
+        d = os.path.join(folder_paths.models_dir, "RMBG", "RMBG-2.0")
+        if not os.path.isfile(os.path.join(d, "model.safetensors")):
+            from huggingface_hub import snapshot_download
+
+            print("[MidFR] downloading %s (about 0.9 GB) to %s" % (RMBG_REPO, d), flush=True)
+            snapshot_download(RMBG_REPO, local_dir=d, allow_patterns=["*.json", "*.py", "model.safetensors"])
+        spec = importlib.util.spec_from_file_location("BiRefNetConfig", os.path.join(d, "BiRefNet_config.py"))
+        cfg = importlib.util.module_from_spec(spec)
+        sys.modules["BiRefNetConfig"] = cfg  # birefnet.py imports it by this name once the relative import is fixed
+        spec.loader.exec_module(cfg)
+        with open(os.path.join(d, "birefnet.py")) as f:
+            src = f.read().replace("from .BiRefNet_config import BiRefNetConfig", "from BiRefNetConfig import BiRefNetConfig")
+        mod = types.ModuleType("midfr_birefnet")
+        exec(compile(src, os.path.join(d, "birefnet.py"), "exec"), mod.__dict__)
+        import safetensors.torch
+
+        net = mod.BiRefNet(cfg.BiRefNetConfig())
+        net.load_state_dict(safetensors.torch.load_file(os.path.join(d, "model.safetensors")))
+        _MATTE["m"] = net.eval()
+    import comfy.model_management as mm
+
+    dev = mm.get_torch_device()
+    net = _MATTE["m"].to(dev)
+    x = img_bhwc[0].permute(2, 0, 1)[None].float().to(dev)
+    H, W = x.shape[-2:]
+    x = F.interpolate(x, size=(1024, 1024), mode="bilinear", align_corners=False)
+    x = (x - torch.tensor([0.485, 0.456, 0.406], device=dev)[:, None, None]) / torch.tensor([0.229, 0.224, 0.225], device=dev)[:, None, None]
+    with torch.no_grad():
+        m = net(x)[-1].sigmoid()
+    net.to("cpu")
+    mm.soft_empty_cache()
+    return F.interpolate(m.float(), size=(H, W), mode="bilinear", align_corners=False)[0, 0].clamp(0, 1).cpu().numpy()
+
+
+def _pass_cuts(passes, H, W):
+    """(H, W) numpy mask of the 'cut' rects in Image BBox Layout's passes JSON (only inside each pass's box), or None."""
+    import json
+
+    try:
+        todo = json.loads(passes) if passes else []
+    except (TypeError, ValueError):
+        return None
+    m = np.zeros((H, W), dtype=np.float32)
+    for p in todo if isinstance(todo, list) else []:
+        for c in p.get("cut") or []:
+            x0, y0, x1, y1 = (int(v) for v in c)
+            m[y0:y1, x0:x1] = 1.0
+    return m if m.any() else None
 
 
 def _mask_np(mask, height, width):
@@ -266,17 +329,54 @@ class InvokeInpaintingMOSS:
                 "context": ("STRING", {"forceInput": True, "tooltip":
                     "Per-box mode: a 'keep these unchanged' line (from Scene Context (Qwen VL)) added after each box's instruction, "
                     "so skin tone, lips, eye colour etc. are stated instead of left for the model to guess"}),
+                "cut_mask": ("MASK", {"tooltip":
+                    "The 'cuts' output of Image BBox Layout (what its red subtraction boxes took out of the boxes). With cut_mode 'keep subject in front' "
+                    "the boxes are drawn whole and only the subject inside the cuts is put back, so a title can run behind a head"}),
+                "cut_mode": (CUT_MODES, {"default": CUT_MODES[0], "tooltip":
+                    "Red subtraction boxes. keep subject in front: the box is drawn whole (a title stays one piece), then the subject "
+                    "(person, object) found inside the cuts is pasted back over it, so the new content sits behind it. "
+                    "hole: nothing inside the cuts is drawn (the box gets a hole; text across it comes out broken)"}),
+                "box_feather": ("FLOAT", {"default": 0.15, "min": 0.0, "max": 0.5, "step": 0.01, "tooltip":
+                    "Fade the result in from the edge of each box (or painted mask) over this fraction of its smaller side: 0.15 on a "
+                    "150 px box = about 22 px. Scales with the box, so small boxes get no hard edge and big ones a wide blend. 0 = off"}),
             },
         }
 
     def run(self, model, vae, image, seed, steps, cfg, strength, edge_size,
             coherence_mode, minimum_denoise, mask_blur, scale_before_processing, crop_to_box=False,
             context_padding=-1, positive=None, negative=None, box_mask=None, inpaint_mask=None,
-            clip=None, passes=None, edit_format="ai-toolkit", hide_edit_area="keep", expand=16, negative_prompt="", box_working_mp=-1.0, prompt="", prompt_style="instruction", tone_fix=False, edge_restore=0.0, skin_match=True, seam_match=True, preserve_unchanged=False, context="", hide_mask=None):
+            clip=None, passes=None, edit_format="ai-toolkit", hide_edit_area="keep", expand=16, negative_prompt="", box_working_mp=-1.0, prompt="", prompt_style="instruction", tone_fix=False, edge_restore=0.0, skin_match=True, seam_match=True, preserve_unchanged=False, context="", hide_mask=None,
+            cut_mask=None, cut_mode=None, box_feather=0.15):
+        keep_front = (cut_mode or CUT_MODES[0]) == CUT_MODES[0]
+        _, H, W, _ = image.shape
+        cut = None
+        if keep_front and clip is not None and passes:
+            cut = _pass_cuts(passes, H, W)
+        elif keep_front and cut_mask is not None and positive is not None:
+            cut = _mask_np(cut_mask, H, W)
+            if box_mask is not None and cut is not None:
+                box_mask = torch.from_numpy(np.maximum(_mask_np(box_mask, H, W), cut))[None]
+        if cut is not None and float(cut.max()) > 0.001:
+            # the boxes are drawn whole (passes keep their cuts out of the box only in 'hole' mode), then the subject inside the cuts is put back
+            # not self.run: the FLUX.2 subclass has its own signature
+            out, pasted = InvokeInpaintingMOSS.run(
+                self, model, vae, image, seed, steps, cfg, strength, edge_size, coherence_mode, minimum_denoise, mask_blur,
+                scale_before_processing, crop_to_box, context_padding, positive, negative, box_mask, inpaint_mask, clip,
+                passes, edit_format, hide_edit_area, expand, negative_prompt, box_working_mp, prompt, prompt_style, tone_fix,
+                edge_restore, skin_match, seam_match, preserve_unchanged, context, hide_mask, None, "_whole", box_feather)
+            orig = image[:1, :, :, :3].to(out.device).float()
+            # the cut grown past the paste-back's blend (outside the boxes that is the untouched picture anyway, so no seam where the
+            # box ends) times the matte, its soft fringe tightened so the old backdrop does not ghost through the hair
+            r = mask_blur + edge_size + 8
+            cut = _blur(torch.from_numpy(_grow(cut, r))[None, None], 9)[0, 0].numpy()
+            matte = np.clip((subject_matte(orig) - 0.15) / 0.7, 0.0, 1.0)
+            a = torch.from_numpy(cut * matte).float().to(out.device)
+            out = out * (1.0 - a[None, ..., None]) + orig * a[None, ..., None]
+            return (out, pasted * (1.0 - a[None].to(pasted.device)))
         if clip is not None and (passes or (prompt or "").strip()):
             return self.run_passes(model, clip, vae, image, passes, seed, steps, cfg, strength, edge_size, coherence_mode,
                                    minimum_denoise, mask_blur, scale_before_processing, inpaint_mask, edit_format,
-                                   hide_edit_area, expand, negative_prompt, box_working_mp, context_padding, prompt, prompt_style, tone_fix, edge_restore, skin_match, seam_match, preserve_unchanged, context, hide_mask)
+                                   hide_edit_area, expand, negative_prompt, box_working_mp, context_padding, prompt, prompt_style, tone_fix, edge_restore, skin_match, seam_match, preserve_unchanged, context, hide_mask, cut_mode, box_feather)
         if positive is None or negative is None:
             raise ValueError("Connect positive and negative, or clip + passes for per-box mode.")
         pad = max(0, context_padding)
@@ -305,12 +405,12 @@ class InvokeInpaintingMOSS:
                     pad = min_window_padding(*r, auto_context_padding(*r), W, H) if r else 0
         return self.run_one(model, positive, negative, vae, image, seed, steps, cfg, strength, edge_size,
                             coherence_mode, minimum_denoise, mask_blur, scale_before_processing, crop_to_box,
-                            pad, box_mask, inpaint_mask, window_ref=window_ref)
+                            pad, box_mask, inpaint_mask, window_ref=window_ref, feather=box_feather)
 
 
     def run_passes(self, model, clip, vae, image, passes, seed, steps, cfg, strength, edge_size, coherence_mode,
                    minimum_denoise, mask_blur, scale, inpaint_mask, edit_format, hide_edit_area, expand, negative_prompt,
-                   box_working_mp=-1.0, context_padding=-1, scene="", prompt_style="instruction", tone_fix=False, edge_restore=0.0, skin_match=True, seam_match=True, preserve_unchanged=False, context="", hide_mask=None):
+                   box_working_mp=-1.0, context_padding=-1, scene="", prompt_style="instruction", tone_fix=False, edge_restore=0.0, skin_match=True, seam_match=True, preserve_unchanged=False, context="", hide_mask=None, cut_mode=None, feather=0.0):
         import json
 
         try:
@@ -346,6 +446,12 @@ class InvokeInpaintingMOSS:
             eff_pad = auto_context_padding(x0, y0, x1, y1) if context_padding < 0 else context_padding
             box = np.zeros((H, W), dtype=np.float32)
             box[y0:y1, x0:x1] = 1.0
+            # Image BBox Layout's red subtraction boxes: a hole in the box, unless run() draws the box whole and puts the subject back
+            cuts = [] if cut_mode == "_whole" else [[int(v) for v in c] for c in p.get("cut") or []]
+            for cx0, cy0, cx1, cy1 in cuts:
+                box[cy0:cy1, cx0:cx1] = 0.0
+            if not box.any():
+                continue
             box_t = torch.from_numpy(box)[None]
             pinp = inp * box if inp is not None and float((inp * box).max()) > 0.001 else None  # only paint inside this box
             pinp_t = torch.from_numpy(np.ascontiguousarray(pinp)).float()[None] if pinp is not None else None
@@ -359,8 +465,7 @@ class InvokeInpaintingMOSS:
                     tx0, ty0 = max(0, x0 - eff_pad), max(0, y0 - eff_pad)
                     tx1, ty1 = min(W, x1 + eff_pad), min(H, y1 + eff_pad)
                     tw, th = tx1 - tx0, ty1 - ty0
-                    tb = np.zeros((th, tw), dtype=np.float32)
-                    tb[y0 - ty0:y1 - ty0, x0 - tx0:x1 - tx0] = 1.0
+                    tb = np.ascontiguousarray(box[ty0:ty1, tx0:tx1])  # the box (minus its cuts) inside the tight crop
                     tinp_t = torch.from_numpy(np.ascontiguousarray(pinp[ty0:ty1, tx0:tx1] * tb)).float()[None] if pinp is not None else None
                     # the layout prompt's coordinates are relative to the picture the model sees: redo them for the window
                     sub_prompt = _layout_prompt(p.get("caption"), p.get("summary", ""), x0 - wx0, y0 - wy0, x1 - wx0, y1 - wy0, wx1 - wx0, wy1 - wy0) \
@@ -370,7 +475,7 @@ class InvokeInpaintingMOSS:
                                                  hide[ty0:ty1, tx0:tx1] if hide is not None else None, reference=False)
                     cur, pasted = self.run_one(model, pos, neg, vae, cur, seed, steps, cfg, st, edge_size, coherence_mode,
                                                minimum_denoise, mask_blur, "off", True, win, box_t, pinp_t,
-                                               tone_fix, edge_restore, skin_match, seam_match, preserve_unchanged)
+                                               tone_fix, edge_restore, skin_match, seam_match, preserve_unchanged, feather=feather)
                     union = torch.maximum(union, pasted.to(union.device))
                     continue
                 px0, py0 = max(0, x0 - eff_pad), max(0, y0 - eff_pad)
@@ -386,6 +491,8 @@ class InvokeInpaintingMOSS:
                     by0, by1 = int((y0 - py0) * fy), min(sh, int(np.ceil((y1 - py0) * fy)))
                     box = np.zeros((sh, sw), dtype=np.float32)
                     box[by0:by1, bx0:bx1] = 1.0
+                    for cx0, cy0, cx1, cy1 in cuts:
+                        box[int((cy0 - py0) * fy):int(np.ceil((cy1 - py0) * fy)), int((cx0 - px0) * fx):int(np.ceil((cx1 - px0) * fx))] = 0.0
                     sbox_t = torch.from_numpy(box)[None]
                     sinp_t = None
                     if inp is not None:
@@ -401,7 +508,7 @@ class InvokeInpaintingMOSS:
                     pos, neg = self._encode_pair(enc, clip, vae, edit_format, sub, hide_edit_area, expand, sbox_t, sinp_t,
                                                  sub_prompt, negative_prompt, hide_c, reference=False)
                     res, pasted = self.run_one(model, pos, neg, vae, sub, seed, steps, cfg, st, edge_size, coherence_mode,
-                                               minimum_denoise, mask_blur, "off", False, 0, sbox_t, sinp_t, tone_fix, edge_restore, skin_match, seam_match, preserve_unchanged)
+                                               minimum_denoise, mask_blur, "off", False, 0, sbox_t, sinp_t, tone_fix, edge_restore, skin_match, seam_match, preserve_unchanged, feather=feather)
                     gen = _resize(res.to(cur.device).float(), ch, cw)
                     a = _resize(pasted.to(cur.device).float()[..., None], ch, cw)
                     cur = cur.clone()
@@ -411,7 +518,7 @@ class InvokeInpaintingMOSS:
             pos, neg = self._encode_pair(enc, clip, vae, edit_format, cur, hide_edit_area, expand, box_t, pinp_t,
                                          p.get("prompt") or "", negative_prompt, hide * box if hide is not None else None)
             cur, pasted = self.run_one(model, pos, neg, vae, cur, seed, steps, cfg, st, edge_size, coherence_mode,
-                                       minimum_denoise, mask_blur, scale, False, 0, box_t, pinp_t, tone_fix, edge_restore, skin_match, seam_match, preserve_unchanged)
+                                       minimum_denoise, mask_blur, scale, False, 0, box_t, pinp_t, tone_fix, edge_restore, skin_match, seam_match, preserve_unchanged, feather=feather)
             union = torch.maximum(union, pasted.to(union.device))
         return (cur, union)
 
@@ -432,12 +539,12 @@ class InvokeInpaintingMOSS:
 
     def run_one(self, model, positive, negative, vae, image, seed, steps, cfg, strength, edge_size,
                 coherence_mode, minimum_denoise, mask_blur, scale_before_processing, crop_to_box=False,
-                context_padding=0, box_mask=None, inpaint_mask=None, tone_fix=False, edge_restore=0.0, skin_match=True, seam_match=True, preserve_unchanged=False, window_ref=None):
+                context_padding=0, box_mask=None, inpaint_mask=None, tone_fix=False, edge_restore=0.0, skin_match=True, seam_match=True, preserve_unchanged=False, window_ref=None, feather=0.0):
         image = image[:1]
         _, H, W, _ = image.shape
         plan = plan_inpaint(H, W, _mask_np(box_mask, H, W), _mask_np(inpaint_mask, H, W),
                             "off" if window_ref is not None else scale_before_processing, edge_size, coherence_mode, minimum_denoise, mask_blur, crop_to_box,
-                            context_padding)
+                            context_padding, feather)
         x0, y0, x1, y1 = plan["rect"]
         cw, ch = plan["crop_size"]
         pw, ph = plan["proc_size"]
@@ -493,7 +600,7 @@ class InvokeInpaintingMOSS:
             # Cells only partly inside the repaint mask are denoised for just the last few steps; the model shifts their
             # tone (lighter, washed blocks along the mask edge). Show the original there instead: the more a cell is
             # repainted, the more of the result is used (nothing below `edge_restore`, everything at full weight).
-            wt = torch.from_numpy(np.ascontiguousarray(plan["weight"])).float()[None, None]
+            wt = torch.from_numpy(np.ascontiguousarray(plan["edge_weight"])).float()[None, None]
             wt = F.interpolate(wt, size=(max(1, ph // 16), max(1, pw // 16)), mode="bilinear", align_corners=False)
             wt = F.interpolate(wt, size=(alpha.shape[0], alpha.shape[1]), mode="bilinear", align_corners=False)[0, 0]
             alpha = alpha * ((wt.to(alpha.device) - edge_restore) / (1.0 - edge_restore)).clamp(0, 1)
@@ -520,6 +627,8 @@ class InvokeInpaintingMOSS:
             # different patch (grey wall turning white) inside a changed object is part of the change
             keep = _soft_dil(torch.maximum(chg, closed), 9, 9)[0, 0]
             alpha = alpha * keep
+        if plan["feather"] is not None:  # last, so edge_restore's hard cut-off does not sharpen it again
+            alpha = alpha * torch.from_numpy(np.ascontiguousarray(plan["feather"])).float().to(alpha.device)
         if seam_match:
             gen = _seam_match(gen, crop[:, :, :, :3].float(), alpha)
         a = alpha[None, :, :, None]

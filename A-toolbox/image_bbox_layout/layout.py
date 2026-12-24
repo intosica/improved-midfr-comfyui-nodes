@@ -16,7 +16,8 @@ import math
 
 def parse_boxes(data):
     """The editor's `bbox_data` (JSON list, coordinates normalised 0..1, top-left origin)
-    -> clean list of {x0,y0,x1,y1,caption}. Invalid entries are dropped."""
+    -> clean list of {x0,y0,x1,y1,caption,strength,subtract}. Invalid entries are dropped.
+    `subtract` boxes (red in the editor) cut their area out of every other box."""
     try:
         raw = json.loads(data) if isinstance(data, (str, bytes)) else data
     except (TypeError, ValueError):
@@ -46,7 +47,8 @@ def parse_boxes(data):
         except (TypeError, ValueError):
             strength = None
         out.append({"x0": x0, "y0": y0, "x1": x1, "y1": y1,
-                    "caption": str(b.get("caption") or "").strip(), "strength": strength})
+                    "caption": str(b.get("caption") or "").strip(), "strength": strength,
+                    "subtract": b.get("subtract") is True})
     return out
 
 
@@ -58,22 +60,61 @@ def _ceil(v):
     return math.ceil(round(v, 4))
 
 
-def box_rects(bbox_data, width, height):
+def _rect(b, width, height):
+    """Enclosing pixel rect of a parsed box, or None when it covers no pixel."""
+    x0, x1 = max(0, _floor(b["x0"] * width)), min(width, _ceil(b["x1"] * width))
+    y0, y1 = max(0, _floor(b["y0"] * height)), min(height, _ceil(b["y1"] * height))
+    return (x0, y0, x1, y1) if x1 > x0 and y1 > y0 else None
+
+
+def box_rects(bbox_data, width, height, subtract=False):
     """Pixel rectangles (x0, y0, x1, y1) of the boxes on a width x height image, top-left origin.
-    Used to turn the boxes into a mask; same enclosing floor/ceil maths as the layout JSON."""
-    rects = []
-    for b in parse_boxes(bbox_data):
-        x0, x1 = max(0, _floor(b["x0"] * width)), min(width, _ceil(b["x1"] * width))
-        y0, y1 = max(0, _floor(b["y0"] * height)), min(height, _ceil(b["y1"] * height))
-        if x1 > x0 and y1 > y0:
-            rects.append((x0, y0, x1, y1))
-    return rects
+    Used to turn the boxes into a mask; same enclosing floor/ceil maths as the layout JSON.
+    subtract=False: the normal boxes; True: the subtraction (cut) boxes."""
+    rects = (_rect(b, width, height) for b in parse_boxes(bbox_data) if b["subtract"] == subtract)
+    return [r for r in rects if r]
+
+
+def box_mask(bbox_data, width, height):
+    """Float32 (height, width) numpy mask: the normal boxes minus the subtraction boxes."""
+    import numpy as np
+
+    m = np.zeros((height, width), dtype="float32")
+    for x0, y0, x1, y1 in box_rects(bbox_data, width, height):
+        m[y0:y1, x0:x1] = 1.0
+    for x0, y0, x1, y1 in box_rects(bbox_data, width, height, subtract=True):
+        m[y0:y1, x0:x1] = 0.0
+    return m
+
+
+def cut_mask(bbox_data, width, height):
+    """Float32 (height, width) numpy mask: what the subtraction boxes took out of the normal boxes
+    (box_mask + cut_mask = the full normal boxes)."""
+    import numpy as np
+
+    full = np.zeros((height, width), dtype="float32")
+    for x0, y0, x1, y1 in box_rects(bbox_data, width, height):
+        full[y0:y1, x0:x1] = 1.0
+    return full - box_mask(bbox_data, width, height)
+
+
+def _cuts(rect, cuts):
+    """The parts of the cut rects that fall inside `rect`, as [x0, y0, x1, y1] lists."""
+    x0, y0, x1, y1 = rect
+    out = []
+    for cx0, cy0, cx1, cy1 in cuts:
+        r = [max(x0, cx0), max(y0, cy0), min(x1, cx1), min(y1, cy1)]
+        if r[2] > r[0] and r[3] > r[1]:
+            out.append(r)
+    return out
 
 
 def build_prompt(bbox_data, width, height, prompt=""):
     """-> MOSS-Image layout JSON when there are boxes, otherwise the plain prompt."""
     items = []
     for b in parse_boxes(bbox_data):
+        if b["subtract"]:  # cuts only shape the masks; the model gets no item for them
+            continue
         # Pixel edges enclosing the box, origin at the canvas centre (same maths as the core node).
         ymin = _floor(b["y0"] * height) - height // 2
         xmin = _floor(b["x0"] * width) - width // 2
@@ -90,21 +131,37 @@ def build_prompt(bbox_data, width, height, prompt=""):
 
 
 def build_passes(bbox_data, width, height, prompt=""):
-    """One edit pass per box, in order -> JSON list of {"rect": [x0, y0, x1, y1] (px), "prompt": layout prompt with
-    just that box, "strength": the box's own strength or null}. [] when there are no boxes."""
-    rects = box_rects(bbox_data, width, height)
-    boxes = parse_boxes(bbox_data)
+    """One edit pass per normal box, in order -> JSON list of {"rect": [x0, y0, x1, y1] (px), "prompt": layout prompt
+    with just that box, "strength": the box's own strength or null, "cut": [[x0, y0, x1, y1], ...] the parts of the
+    subtraction boxes inside rect (only when there are any)}. [] when there are no boxes.
+    A box that the cuts cover completely gets no pass."""
+    cuts = box_rects(bbox_data, width, height, subtract=True)
     out = []
-    for b in boxes:  # same filter as box_rects so the two stay in step
-        x0, x1 = max(0, _floor(b["x0"] * width)), min(width, _ceil(b["x1"] * width))
-        y0, y1 = max(0, _floor(b["y0"] * height)), min(height, _ceil(b["y1"] * height))
-        if x1 <= x0 or y1 <= y0:
+    for b in parse_boxes(bbox_data):
+        r = None if b["subtract"] else _rect(b, width, height)
+        if not r:
+            continue
+        cut = _cuts(r, cuts)
+        if cut and _covered(r, cut):
             continue
         one = [{"x": b["x0"], "y": b["y0"], "w": b["x1"] - b["x0"], "h": b["y1"] - b["y0"], "caption": b["caption"]}]
-        out.append({"rect": [x0, y0, x1, y1], "prompt": build_prompt(one, width, height, prompt), "strength": b["strength"],
-                    "caption": b["caption"], "summary": prompt.strip()})
-    assert len(out) == len(rects)
+        p = {"rect": list(r), "prompt": build_prompt(one, width, height, prompt), "strength": b["strength"],
+             "caption": b["caption"], "summary": prompt.strip()}
+        if cut:
+            p["cut"] = cut
+        out.append(p)
     return json.dumps(out, separators=(",", ":"))
+
+
+def _covered(rect, cuts):
+    """True when the cuts leave no pixel of rect."""
+    import numpy as np
+
+    x0, y0, x1, y1 = rect
+    m = np.ones((y1 - y0, x1 - x0), dtype=bool)
+    for cx0, cy0, cx1, cy1 in cuts:
+        m[cy0 - y0:cy1 - y0, cx0 - x0:cx1 - x0] = False
+    return not m.any()
 
 
 MASK_MODES = ("boxes + masks", "boxes only", "masks only", "whole image")
