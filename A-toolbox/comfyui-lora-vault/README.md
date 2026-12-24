@@ -58,7 +58,12 @@ No subscription, licence or account of any kind. A Civitai API key is optional (
 - **Fused qkv LoRAs are split automatically.** Some LoRAs store attention as one fused `qkv` weight, which
   ComfyUI silently drops on models with separate q/k/v. The loader splits these exactly (no approximation), so
   they actually apply. The `loaded` output reports e.g. `split 24 fused qkv`.
-- On Civitai model pages the extension adds an **Add to Lora Vault** button (and ✔ badges on cards you own).
+- On Civitai model pages the extension adds **Add to Vault** and **Pin + Download** buttons under the Download button
+  (**Add to Vault** saves the metadata only; **Pin + Download** pins it and downloads the weights now; the button turns
+  green when pressed). Model cards in listings get a grey 💾 icon
+  under their top-right icons that adds the model to your vault without opening it (it turns green once it's in; click it again to remove it,
+  unless it's pinned).
+- If ComfyUI isn't running, what you add is kept by the extension and sent when ComfyUI starts (the extension popup shows how many are waiting).
 
 ## Vault page (`/lora_vault`)
 
@@ -91,7 +96,7 @@ Unpinning removes the export and trims previews back. A refresh never deletes pr
 |---|---|
 | Library, settings, previews, removal backups | `ComfyUI/user/lora_vault/` |
 | Download cache (evicted oldest-first past the cap) | `<loras folder>/_vault/cache/` |
-| Pinned weights (kept forever) | `<loras folder>/_vault/pinned/` |
+| Pinned weights (kept forever) | `<loras folder>/<Base Model>/<LoRA name>.safetensors` (existing pins are moved there when ComfyUI starts) |
 
 ## Notes & limits
 

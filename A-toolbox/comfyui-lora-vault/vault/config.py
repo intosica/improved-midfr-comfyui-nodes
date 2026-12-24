@@ -6,6 +6,7 @@ your library, previews or API key.
 """
 import json
 import os
+import re
 import threading
 
 VERSION = "0.1.0"
@@ -141,8 +142,9 @@ def cache_dir() -> str:
     return d
 
 
-def pinned_dir() -> str:
-    d = os.path.join(lora_root(), "_vault", "pinned")
+def pinned_dir(base_model: str) -> str:
+    """Pinned weights live in <loras>/<Base Model>/ (never evicted)."""
+    d = os.path.join(lora_root(), re.sub(r'[<>:"/\|?*\x00-\x1f]+', "_", base_model or "").strip(" .") or "Other")
     os.makedirs(d, exist_ok=True)
     return d
 

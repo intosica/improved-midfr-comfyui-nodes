@@ -198,9 +198,11 @@ def _do_save(body: dict) -> int:
             raise ValueError("That doesn't look like a Civitai model link.")
     rec = snapshot.save_version(version_id=version_id, model_id=model_id)
     vid = rec["version_id"]
-    if body.get("pin") or body.get("download"):
+    if body.get("download"):  # pin + download now, or just download into the cache
         pin = bool(body.get("pin"))
         _bg(vid, lambda: storage.ensure_local(vid, pin=pin))
+    elif body.get("pin"):     # pin only: the weights download the first time a workflow uses them
+        storage.mark_pinned(vid)
     return vid
 
 
