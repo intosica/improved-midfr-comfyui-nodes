@@ -104,7 +104,7 @@ app.registerExtension({
     for (const w of [imageW, dataW, maskW]) if (w) { w.hidden = true; w.computeSize = () => [0, -4]; }
     addStyle();
 
-    let boxes = [];       // {x,y,w,h,caption,strength,feather?,subtract?}, normalised
+    let boxes = [];       // {x,y,w,h,caption,strength,feather?,context?,subtract?}, normalised
     let aspect = 0;       // image width / height once loaded
     let maskImg = null;   // the painted mask (alpha), for the preview
     let promptMode = false; // the plain prompt box is shown instead of the box editor: keep the picture, drop the editing UI
@@ -147,7 +147,7 @@ app.registerExtension({
           const x = clamp01(+r.x), y = clamp01(+r.y);
           const w = Math.min(+r.w, 1 - x), h = Math.min(+r.h, 1 - y);
           if (!(w > 0) || !(h > 0)) continue;
-          boxes.push({ x, y, w, h, caption: typeof r.caption === "string" ? r.caption : "", strength: r.strength == null || r.strength === "" ? null : +r.strength, ...(r.feather != null && r.feather !== "" ? { feather: +r.feather } : {}), ...(r.subtract === true ? { subtract: true } : {}) });
+          boxes.push({ x, y, w, h, caption: typeof r.caption === "string" ? r.caption : "", strength: r.strength == null || r.strength === "" ? null : +r.strength, ...(r.feather != null && r.feather !== "" ? { feather: +r.feather } : {}), ...(r.context != null && r.context !== "" ? { context: +r.context } : {}), ...(r.subtract === true ? { subtract: true } : {}) });
         }
       }
     }
@@ -313,13 +313,12 @@ app.registerExtension({
 
 
 // Settings live in a popup opened by a gear button at the top right of the node, so the node stays small.
-const SETTINGS = ["max_megapixels", "mask_feather"];
-const LEGACY = ["mask_mode", "mask_grow"]; // unused by the backend now; kept so saved workflows load
+const SETTINGS = ["max_megapixels"];
+const LEGACY = ["mask_mode", "mask_grow", "mask_feather"]; // unused by the backend now; kept so saved workflows load
 const LABELS = {
   max_megapixels: ["Max megapixels", "Image is downscaled to this size (sides snap to 16)"],
   mask_mode: ["Mask from", "boxes + masks, boxes only, masks only, or the whole image"],
   mask_grow: ["Grow mask (px)", "Expand the mask this many pixels"],
-  mask_feather: ["Box feather (px)", "Every box fades out over this many px past its edge, so edits blend in. A box's own Feather (editor) wins"],
 };
 const BTN = 22; // gear hit box, px
 
@@ -480,6 +479,9 @@ app.registerExtension({
     const cfg = node.onConfigure;
     node.onConfigure = function () {
       const r = cfg?.apply(this, arguments);
+      // workflows saved before auto_percent existed put a blank trailing value on it
+      const ap = this.widgets?.find((w) => w.name === "auto_percent");
+      if (ap && typeof ap.value !== "number") ap.value = 100;
       hideSettings(this, false); // saved size already excludes them
       applyView(this, false);
       return r;

@@ -163,13 +163,19 @@ class SubtractTests(unittest.TestCase):
 
     def test_box_feather(self):
         d = json.dumps([{"x": 0.25, "y": 0.25, "w": 0.25, "h": 0.25, "caption": "a"},
-                        {"x": 0.0, "y": 0.75, "w": 0.25, "h": 0.25, "caption": "b", "feather": 4}])
-        m = layout.box_mask(d, 64, 64, 8)
+                        {"x": 0.0, "y": 0.75, "w": 0.25, "h": 0.25, "caption": "b", "feather": 4, "context": 40}])
+        self.assertEqual(layout.auto_feather((0, 0, 16, 16)), 14)  # 3.6 x sqrt(16)
+        self.assertEqual(layout.auto_feather((0, 0, 864, 240), 1.0), 56)
+        self.assertEqual(layout.auto_feather((0, 0, 864, 240), 2.0), 112)
+        self.assertEqual(layout.auto_feather((0, 0, 864, 240), 0.0), 0)
+        m = layout.box_mask(d, 64, 64, 0.5)               # box a: auto 0.5 x 14 = 7 px
         self.assertEqual(m[16:32, 16:32].min(), 1.0)       # inside: untouched
-        self.assertTrue(0.0 < m[24, 36] < 1.0)             # 4 px past box a: fading (node's 8 px)
+        self.assertTrue(0.0 < m[24, 36] < 1.0)             # 4 px past box a: fading
         self.assertEqual(m[24, 42], 0.0)
         self.assertEqual(m[56, 22], 0.0)                   # box b's own 4 px feather is over by 6 px out
-        self.assertEqual([p["feather"] for p in json.loads(layout.build_passes(d, 64, 64, "", 8))], [8, 4])
+        self.assertEqual(layout.box_mask(d, 64, 64)[24, 33], 0.0)  # auto 0 = hard edges
+        p = json.loads(layout.build_passes(d, 64, 64, "", 0.5))
+        self.assertEqual([(q["feather"], q["context_px"], q["auto"]) for q in p], [(7, None, 0.5), (4, 40, 0.5)])
 
     def test_mask_prompt_and_passes(self):
         m = layout.box_mask(self.data, 64, 64)

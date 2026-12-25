@@ -16,9 +16,9 @@ import math
 
 def parse_boxes(data):
     """The editor's `bbox_data` (JSON list, coordinates normalised 0..1, top-left origin)
-    -> clean list of {x0,y0,x1,y1,caption,strength,feather,subtract}. Invalid entries are dropped.
+    -> clean list of {x0,y0,x1,y1,caption,strength,feather,context,subtract}. Invalid entries are dropped.
     `subtract` boxes (red in the editor) cut their area out of every other box. `feather`: px the box fades out over
-    past its edge, None = the node's default."""
+    past its edge, `context`: px of picture around it in per-box passes; None = auto (see auto_feather / Invoke's auto context)."""
     try:
         raw = json.loads(data) if isinstance(data, (str, bytes)) else data
     except (TypeError, ValueError):
@@ -47,13 +47,9 @@ def parse_boxes(data):
                 strength = None
         except (TypeError, ValueError):
             strength = None
-        try:
-            feather = b.get("feather")
-            feather = None if feather in (None, "") else int(min(max(float(feather), 0.0), 512.0))
-        except (TypeError, ValueError, OverflowError):
-            feather = None
+        feather, context = _px(b.get("feather"), 512), _px(b.get("context"), 2048)
         out.append({"x0": x0, "y0": y0, "x1": x1, "y1": y1,
-                    "caption": str(b.get("caption") or "").strip(), "strength": strength, "feather": feather,
+                    "caption": str(b.get("caption") or "").strip(), "strength": strength, "feather": feather, "context": context,
                     "subtract": b.get("subtract") is True})
     return out
 
@@ -97,16 +93,31 @@ def _ramp(height, width, rect, fade):
     return (t * t * (3.0 - 2.0 * t)).astype("float32")
 
 
-def box_mask(bbox_data, width, height, feather=0):
+def _px(v, top):
+    try:
+        return None if v in (None, "") else int(min(max(float(v), 0.0), top))
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def auto_feather(rect, auto=1.0):
+    """Feather (px) for a box with none set: 3.6 x sqrt(its smaller side), times `auto` (the node's auto percent / 100).
+    It grows slower than the box, so a small box gets a bigger share of its size (144 px side -> 43 px = 30%) and a big
+    one a wider band in px (240 px -> 56 px = 23%, 864 px -> 106 px)."""
+    x0, y0, x1, y1 = rect
+    return int(round(auto * 3.6 * math.sqrt(min(x1 - x0, y1 - y0))))
+
+
+def box_mask(bbox_data, width, height, auto=0.0):
     """Float32 (height, width) numpy mask: the normal boxes minus the subtraction boxes. Each box fades out over its own
-    `feather` px past its edge (`feather` here for boxes that have none), so what the edit draws up to the edge blends in."""
+    `feather` px past its edge (auto_feather for boxes that have none), so what the edit draws up to the edge blends in."""
     import numpy as np
 
     m = np.zeros((height, width), dtype="float32")
     for b in parse_boxes(bbox_data):
         r = None if b["subtract"] else _rect(b, width, height)
         if r:
-            m = np.maximum(m, _ramp(height, width, r, feather if b["feather"] is None else b["feather"]))
+            m = np.maximum(m, _ramp(height, width, r, auto_feather(r, auto) if b["feather"] is None else b["feather"]))
     for x0, y0, x1, y1 in box_rects(bbox_data, width, height, subtract=True):
         m[y0:y1, x0:x1] = 0.0
     return m
@@ -155,9 +166,9 @@ def build_prompt(bbox_data, width, height, prompt=""):
     return json.dumps(doc, ensure_ascii=False, separators=(",", ":"))
 
 
-def build_passes(bbox_data, width, height, prompt="", feather=0):
+def build_passes(bbox_data, width, height, prompt="", auto=0.0):
     """One edit pass per normal box, in order -> JSON list of {"rect": [x0, y0, x1, y1] (px), "prompt": layout prompt
-    with just that box, "strength": the box's own strength or null, "feather": px it fades out over past its edge, "cut": [[x0, y0, x1, y1], ...] the parts of the
+    with just that box, "strength": the box's own strength or null, "feather": px it fades out over past its edge, "context_px": its own context px or null, "auto": the auto percent / 100 (scales Invoke's auto context), "cut": [[x0, y0, x1, y1], ...] the parts of the
     subtraction boxes inside rect (only when there are any)}. [] when there are no boxes.
     A box that the cuts cover completely gets no pass."""
     cuts = box_rects(bbox_data, width, height, subtract=True)
@@ -171,7 +182,7 @@ def build_passes(bbox_data, width, height, prompt="", feather=0):
             continue
         one = [{"x": b["x0"], "y": b["y0"], "w": b["x1"] - b["x0"], "h": b["y1"] - b["y0"], "caption": b["caption"]}]
         p = {"rect": list(r), "prompt": build_prompt(one, width, height, prompt), "strength": b["strength"],
-             "feather": feather if b["feather"] is None else b["feather"],
+             "feather": auto_feather(r, auto) if b["feather"] is None else b["feather"], "context_px": b["context"], "auto": auto,
              "caption": b["caption"], "summary": prompt.strip()}
         if cut:
             p["cut"] = cut

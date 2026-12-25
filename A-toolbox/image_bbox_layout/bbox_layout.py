@@ -37,21 +37,25 @@ class ImageBBoxLayout:
                 # Legacy: unused, kept only so the widget values saved in older workflows still line up. Hidden in the UI.
                 "mask_mode": (list(MASK_MODES), {"default": "boxes + masks", "tooltip": "(unused)"}),
                 "mask_grow": ("INT", {"default": 32, "min": 0, "max": 512, "step": 8, "tooltip": "(unused)"}),
-                "mask_feather": ("INT", {"default": 32, "min": 0, "max": 512, "step": 4, "tooltip":
-                    "Box feather (px): every box fades out over this many px past its edge (boxes output and passes), so an edit that "
-                    "reaches the edge blends into the picture instead of stopping at a hard line. A box's own Feather in the editor "
-                    "wins. 0 = hard edges"}),
+                "mask_feather": ("INT", {"default": 32, "min": 0, "max": 512, "step": 8, "tooltip": "(unused)"}),
                 # Managed by the editor; hidden there.
                 "mask_file": ("STRING", {"default": "", "tooltip": "Set by the editor"}),
             },
             "optional": {"mask": ("MASK",),
                          "bbox_json": ("STRING", {"forceInput": True, "tooltip": "Boxes from a link (agent / text node), same JSON as bbox_data: "
                                                   "[{\"x\": 0.1, \"y\": 0.2, \"w\": 0.3, \"h\": 0.2, \"caption\": \"...\", \"strength\": null, \"subtract\": false}], "
-                                                  "coordinates 0..1 from the top left. Used instead of the editor's boxes when not empty."})},
+                                                  "coordinates 0..1 from the top left. Used instead of the editor's boxes when not empty."}),
+                         "auto_percent": ("INT", {"default": 100, "min": 0, "max": 200, "step": 5, "tooltip":
+                             "Auto feather and context for boxes whose Feather / Context are left blank in the editor, in %. Both are set "
+                             "from each box's size: the smaller the box, the larger its feather is compared with the box (a 144 px box "
+                             "fades over ~43 px, a 240 px tall title box ~56 px). 100 = default, 200 = twice as soft and twice the context, "
+                             "0 = hard edges and no extra context"})},
         }
 
     @classmethod
-    def VALIDATE_INPUTS(cls, image):
+    def VALIDATE_INPUTS(cls, image, auto_percent=100):
+        # auto_percent is listed here so a blank value is not an error: workflows saved before it existed have an extra
+        # trailing widget value ("") that lands on it; run() reads that as the default
         if not image or image == "none":
             return "No image loaded: click the upload box on the node."
         if not folder_paths.exists_annotated_filepath(image):
@@ -72,7 +76,7 @@ class ImageBBoxLayout:
             return float("NaN")
 
     def run(self, image, max_megapixels, prompt, bbox_data, mask_mode="boxes + masks",
-            mask_grow=32, mask_feather=32, mask_file="", mask=None, bbox_json=None):
+            mask_grow=32, mask_feather=32, mask_file="", mask=None, bbox_json=None, auto_percent=100):
         if bbox_json and bbox_json.strip() not in ("", "[]"):
             bbox_data = bbox_json
         rgb, alpha = load_rgb_and_alpha(folder_paths.get_annotated_filepath(image))
@@ -82,7 +86,11 @@ class ImageBBoxLayout:
         import numpy as np
         import torch
 
-        boxes = box_mask(bbox_data, w, h, mask_feather)  # normal boxes minus the subtraction boxes, soft edges
+        try:
+            auto = min(max(float(auto_percent), 0.0), 200.0) / 100.0
+        except (TypeError, ValueError):
+            auto = 1.0
+        boxes = box_mask(bbox_data, w, h, auto)  # normal boxes minus the subtraction boxes, soft edges
         ext = None
         if mask is not None:  # external mask: first item, resized to the image if needed
             ext_t = mask.reshape(-1, mask.shape[-2], mask.shape[-1])[:1].unsqueeze(1).float()
@@ -101,7 +109,7 @@ class ImageBBoxLayout:
         if ext is not None:
             painted = np.maximum(painted, ext)
         painted_t = torch.from_numpy(np.ascontiguousarray(painted)).float().clamp(0, 1).unsqueeze(0)
-        return (img, painted_t, build_prompt(bbox_data, w, h, prompt), boxes_t, build_passes(bbox_data, w, h, prompt, mask_feather),
+        return (img, painted_t, build_prompt(bbox_data, w, h, prompt), boxes_t, build_passes(bbox_data, w, h, prompt, auto),
                 torch.from_numpy(cut_mask(bbox_data, w, h)).float().unsqueeze(0))
 
 

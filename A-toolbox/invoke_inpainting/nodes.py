@@ -368,7 +368,7 @@ class InvokeInpaintingMOSS:
             orig = image[:1, :, :, :3].to(out.device).float()
             # the cut grown past the paste-back's blend (outside the boxes that is the untouched picture anyway, so no seam where the
             # box ends) times the matte, its soft fringe tightened so the old backdrop does not ghost through the hair
-            r = mask_blur + edge_size + 8 + 64  # + the box feather band past the box edge
+            r = mask_blur + edge_size + 8 + 112  # + the box feather band past the box edge (auto: ~110 px for a full-width box)
             cut = _blur(torch.from_numpy(_grow(cut, r))[None, None], 9)[0, 0].numpy()
             matte = np.clip((subject_matte(orig) - 0.15) / 0.7, 0.0, 1.0)
             a = torch.from_numpy(cut * matte).float().to(out.device)
@@ -444,7 +444,14 @@ class InvokeInpaintingMOSS:
             eff_mp = 1.0 if box_working_mp < 0 else box_working_mp
             # the text encoder sees the box plus auto_context_padding only: showing it more of the picture pulls the picture's
             # other objects into the box. The sampled window is a different, bigger one (see min_window_padding).
-            eff_pad = auto_context_padding(x0, y0, x1, y1) if context_padding < 0 else context_padding
+            # the box's own Context (Image BBox Layout editor) wins, then this node's context_padding; auto is scaled by the
+            # layout node's auto percent
+            if p.get("context_px") is not None:
+                eff_pad = int(p["context_px"])
+            elif context_padding >= 0:
+                eff_pad = context_padding
+            else:
+                eff_pad = int(round(auto_context_padding(x0, y0, x1, y1) * float(p.get("auto", 1.0))))
             fpx = p.get("feather")  # px this box fades out over past its edge (Image BBox Layout); None = the node's box_feather
             fpx = min(float(fpx), eff_pad) if fpx else 0.0  # the band has to fit in the crop the box is drawn in
             box = box_ramp(H, W, (x0, y0, x1, y1), fpx) if fpx > 0 else np.zeros((H, W), dtype=np.float32)
